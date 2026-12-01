@@ -735,6 +735,14 @@ final class QueryConsoleModel {
         }
     }
 
+    /// Focuses (creating if needed) the data-view tab for a table without loading it,
+    /// so a caller that still has to connect can show the tab — and its "Connecting…"
+    /// state — right away, then load it with `openTable` once the session is live.
+    @discardableResult
+    func showTable(schema: String, table: String, on session: ConnectionSession) -> QueryTab {
+        dataTab(schema: schema, table: table, on: session).tab
+    }
+
     /// Opens the table on the other end of a foreign key, filtered to the rows the
     /// reference selects — "follow this reference", in either direction. Reuses an
     /// existing view of that table, replacing its filter so the same tab doesn't

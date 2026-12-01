@@ -945,11 +945,30 @@ final class AppModel {
         guard let profile = connections.profile(id: result.profileID) else { return }
         Task {
             let session = ensureSession(profile: profile)
-            if !session.isReady, !session.isConnecting {
-                await openSession(session, profile: profile)
-            }
             console.selectSession(session)
             if let nodeID = connections.firstNodeID(forProfile: result.profileID) { selection = nodeID }
+            // A table hit gets its tab before the connect, so the workspace shows
+            // what is happening ("Connecting to …") instead of only the sidebar.
+            let pendingTab = result.table.flatMap { table in
+                result.schema.map { console.showTable(schema: $0, table: table, on: session) }
+            }
+            if !session.isReady {
+                if session.isConnecting {
+                    // Someone else (the organizer) is already connecting — wait for
+                    // it rather than starting a second connect or failing the load.
+                    while session.isConnecting, !Task.isCancelled {
+                        try? await Task.sleep(for: .milliseconds(50))
+                    }
+                } else {
+                    await openSession(session, profile: profile)
+                }
+                guard session.isReady else {
+                    // Loading now would just retry the connect through `ensureReady`;
+                    // show why it failed in the tab instead.
+                    pendingTab?.errorMessage = session.errorMessage ?? String(localized: "Not connected")
+                    return
+                }
+            }
             if let table = result.table, let schema = result.schema {
                 // Picking a table opens the browsable data view, the same as
                 // double-clicking it in the schema tree — not a SELECT in a console tab.

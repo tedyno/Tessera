@@ -62,13 +62,18 @@ struct DetailResultsArea: View {
                 }
             }
             .animation(.snappy(duration: 0.2), value: tab.errorMessage != nil)
-        } else if tab.isRunning {
+        } else if tab.isRunning || tab.session?.isConnecting == true {
             // A first run (opening a table, or Run with no prior result) is in
             // flight — show progress rather than the "No results" empty state,
-            // which reads as "this query returned nothing".
+            // which reads as "this query returned nothing". A tab opened from search
+            // exists before its connection does, so say which step it is on.
             VStack(spacing: 12) {
                 ProgressView()
-                Text("Loading…").font(.callout).foregroundStyle(.secondary)
+                if let session = tab.session, session.isConnecting {
+                    Text("Connecting to \(session.name)…").font(.callout).foregroundStyle(.secondary)
+                } else {
+                    Text("Loading…").font(.callout).foregroundStyle(.secondary)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
