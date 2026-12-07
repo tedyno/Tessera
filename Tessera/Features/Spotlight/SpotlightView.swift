@@ -122,8 +122,9 @@ struct SpotlightView: View {
     private func refresh() async {
         let query = query
         let results = await app.spotlightResults(query: query)
-        // The palette may have moved on while the scan ran in the background.
-        guard query == self.query else { return }
+        // The palette may have moved on while the scan ran in the background (a
+        // cancelled scan returns early with nothing, which must not be shown).
+        guard !Task.isCancelled, query == self.query else { return }
         allResults = results
         searchedQuery = query
     }

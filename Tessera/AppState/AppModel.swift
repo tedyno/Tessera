@@ -848,10 +848,11 @@ final class AppModel {
         shiftWasDown = rawShift
     }
 
-    /// A flat, pre-lowercased searchable entry. The Spotlight index is an array of
-    /// these — built once per schema/connection change so each keystroke is a plain
-    /// `contains` over the flat list, not a re-walk of every schema tree with a
-    /// fresh `.lowercased()` per name.
+    /// A flat, pre-folded searchable entry. The Spotlight index is an array of
+    /// these — built once per schema/connection change so each keystroke is a scan
+    /// of the flat list (`SpotlightSearch.matches`: words against names and their
+    /// context, with a typo-tolerant fallback), not a re-walk of every schema tree
+    /// folding each name afresh.
     @ObservationIgnored private var spotlightIndex: [SpotlightEntry] = []
     /// Signature of the inputs the index was built from; when it changes (a schema
     /// is (re)introspected, or a connection is added/renamed/moved) the index is
@@ -873,34 +874,45 @@ final class AppModel {
         var items: [SpotlightEntry] = []
         for profile in connections.profiles {
             let path = connections.path(forProfile: profile.id)
+            // Context strings are built once per level and shared (copy-on-write)
+            // by every entry beneath, so a large schema costs one per table.
             items.append(SpotlightEntry(kind: .connection, profileID: profile.id,
                                        connectionName: profile.name, path: path,
                                        schema: nil, table: nil, column: nil, indexName: nil,
-                                       lowerTitle: profile.name.lowercased()))
+                                       lowerTitle: SpotlightSearch.fold(profile.name),
+                                       lowerContext: SpotlightEntry.foldContext(path)))
             guard let tree = schemaCache[profile.id]?.tree else { continue }
+            let connectionContext = SpotlightEntry.foldContext(path + [profile.name])
             for namespace in tree.schemas {
                 items.append(SpotlightEntry(kind: .schema, profileID: profile.id,
                                            connectionName: profile.name, path: path,
                                            schema: namespace.name, table: nil, column: nil,
-                                           indexName: nil, lowerTitle: namespace.name.lowercased()))
+                                           indexName: nil, lowerTitle: SpotlightSearch.fold(namespace.name),
+                                           lowerContext: connectionContext))
+                let schemaContext = SpotlightEntry.foldContext(path + [profile.name, namespace.name])
                 for table in namespace.tables {
                     items.append(SpotlightEntry(kind: .table, profileID: profile.id,
                                                connectionName: profile.name, path: path,
                                                schema: namespace.name, table: table.name, column: nil,
-                                               indexName: nil, lowerTitle: table.name.lowercased()))
+                                               indexName: nil, lowerTitle: SpotlightSearch.fold(table.name),
+                                               lowerContext: schemaContext))
+                    let tableContext = SpotlightEntry.foldContext(
+                        path + [profile.name, namespace.name, table.name])
                     for column in table.columns {
                         items.append(SpotlightEntry(kind: .column, profileID: profile.id,
                                                    connectionName: profile.name, path: path,
                                                    schema: namespace.name, table: table.name,
                                                    column: column.name, indexName: nil,
-                                                   lowerTitle: column.name.lowercased()))
+                                                   lowerTitle: SpotlightSearch.fold(column.name),
+                                                   lowerContext: tableContext))
                     }
                     for index in table.indexes {
                         items.append(SpotlightEntry(kind: .index, profileID: profile.id,
                                                    connectionName: profile.name, path: path,
                                                    schema: namespace.name, table: table.name,
                                                    column: nil, indexName: index.name,
-                                                   lowerTitle: index.name.lowercased()))
+                                                   lowerTitle: SpotlightSearch.fold(index.name),
+                                                   lowerContext: tableContext))
                     }
                 }
             }
@@ -924,9 +936,16 @@ final class AppModel {
             spotlightIndexSignature = signature
         }
         let entries = spotlightIndex
-        let matches = await Task.detached(priority: .userInitiated) {
+        let scan = Task.detached(priority: .userInitiated) {
             SpotlightSearch.matches(in: entries, needle: needle)
-        }.value
+        }
+        // A detached task does not inherit cancellation: forward it, so a scan
+        // for a query the user has already typed past stops instead of running on.
+        let matches = await withTaskCancellationHandler {
+            await scan.value
+        } onCancel: {
+            scan.cancel()
+        }
 
         // Live/cached badge is runtime state (session readiness), so it's resolved
         // here rather than baked into the index — and only for what is shown.
