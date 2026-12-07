@@ -5,6 +5,12 @@ import XCTest
 /// live server needed, unlike the integration suite next door.
 final class PostgresValueFormattingTests: XCTestCase {
 
+    func testByteaHex() {
+        XCTAssertEqual(PostgresDriver.byteaHex([UInt8]()), "\\x")
+        XCTAssertEqual(PostgresDriver.byteaHex([0x00, 0x0f, 0xa0, 0xff]), "\\x000fa0ff")
+        XCTAssertEqual(PostgresDriver.byteaHex(Array("Hi".utf8)), "\\x4869")
+    }
+
     func testTimeOfDay() {
         XCTAssertEqual(PostgresDriver.timeOfDay(micros: 0), "00:00:00")
         XCTAssertEqual(PostgresDriver.timeOfDay(micros: (14 * 3600 + 30 * 60 + 5) * 1_000_000),

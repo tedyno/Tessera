@@ -443,6 +443,10 @@ public actor PostgresDriver: DatabaseDriver {
                    let months = buffer.readInteger(endianness: .big, as: Int32.self) {
                     return Self.intervalText(micros: micros, days: Int(days), months: Int(months))
                 }
+            case .bytea:
+                if let buffer = cell.bytes {
+                    return Self.byteaHex(buffer.readableBytesView)
+                }
             default:
                 break
             }
@@ -460,7 +464,19 @@ public actor PostgresDriver: DatabaseDriver {
         String(describing: dataType)
     }
 
-    // MARK: Binary time formatting (internal for tests)
+    // MARK: Binary value formatting (internal for tests)
+
+    /// Raw bytes → Postgres hex output (`\x0a1b…`), the same text psql shows and
+    /// a valid bytea literal, so an edited cell round-trips.
+    static func byteaHex<Bytes: Sequence>(_ bytes: Bytes) -> String where Bytes.Element == UInt8 {
+        let digits = Array("0123456789abcdef".utf8)
+        var out: [UInt8] = [UInt8(ascii: "\\"), UInt8(ascii: "x")]
+        for byte in bytes {
+            out.append(digits[Int(byte >> 4)])
+            out.append(digits[Int(byte & 0x0f)])
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
 
     /// Microseconds since midnight → `HH:mm:ss[.ffffff]`, fraction only when
     /// nonzero and with trailing zeros trimmed — matching psql's text output.
