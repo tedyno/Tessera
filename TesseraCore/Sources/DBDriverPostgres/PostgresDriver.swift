@@ -394,78 +394,20 @@ public actor PostgresDriver: DatabaseDriver {
         return configuration
     }
 
-    /// Renders a cell to display text. `nil` means SQL NULL. Decoding is driven by
-    /// the column's actual Postgres type (values often arrive in binary format, so
-    /// we must not blindly read bytes as text). Unknown types fall back to their
-    /// text-format bytes.
-    /// Shared ISO-8601 style for timestamp/date cells (see `stringify`).
-    private static let iso8601Style = Date.ISO8601FormatStyle()
+    /// Shared ISO-8601 style for timestamp/date cells (see `binaryText`).
+    static let iso8601Style = Date.ISO8601FormatStyle()
 
+    /// Renders a cell to display text. `nil` means SQL NULL. PostgresNIO requests
+    /// every result column in binary format, so decoding is driven by the column's
+    /// Postgres type (see `PostgresBinaryText.swift`); a text-format cell is
+    /// already the server's own rendering.
     private static func stringify(_ cell: PostgresCell) -> String? {
-        guard cell.bytes != nil else { return nil }
-        do {
-            switch cell.dataType {
-            case .bool:
-                return try cell.decode(Bool.self) ? "true" : "false"
-            case .int2:
-                return String(try cell.decode(Int16.self))
-            case .int4, .oid:
-                return String(try cell.decode(Int32.self))
-            case .int8:
-                return String(try cell.decode(Int64.self))
-            case .float4:
-                return String(try cell.decode(Float.self))
-            case .float8:
-                return String(try cell.decode(Double.self))
-            case .numeric:
-                return try cell.decode(Decimal.self).description
-            case .uuid:
-                // Postgres renders UUIDs lowercase; Swift's uuidString is uppercase.
-                return try cell.decode(UUID.self).uuidString.lowercased()
-            case .timestamp, .timestamptz, .date:
-                // Reuse one format style — `Date.ISO8601Format()` builds a fresh one
-                // per call, which adds up over a timestamp-heavy result.
-                return try cell.decode(Date.self).formatted(Self.iso8601Style)
-            case .text, .varchar, .bpchar, .name, .char, .json, .jsonb:
-                return try cell.decode(String.self)
-            // PostgresNIO delivers results in binary format, and it has no
-            // Swift decoders for these — read the wire layout directly, or the
-            // fallback below would render the raw bytes as UTF-8 garbage.
-            case .time:
-                if var buffer = cell.bytes,
-                   let micros = buffer.readInteger(endianness: .big, as: Int64.self) {
-                    return Self.timeOfDay(micros: micros)
-                }
-            case .timetz:
-                if var buffer = cell.bytes,
-                   let micros = buffer.readInteger(endianness: .big, as: Int64.self),
-                   let zone = buffer.readInteger(endianness: .big, as: Int32.self) {
-                    // The wire carries seconds WEST of UTC; display convention
-                    // is the opposite sign.
-                    return Self.timeOfDay(micros: micros) + Self.zoneOffset(seconds: -Int(zone))
-                }
-            case .interval:
-                if var buffer = cell.bytes,
-                   let micros = buffer.readInteger(endianness: .big, as: Int64.self),
-                   let days = buffer.readInteger(endianness: .big, as: Int32.self),
-                   let months = buffer.readInteger(endianness: .big, as: Int32.self) {
-                    return Self.intervalText(micros: micros, days: Int(days), months: Int(months))
-                }
-            case .bytea:
-                if let buffer = cell.bytes {
-                    return Self.byteaHex(buffer.readableBytesView)
-                }
-            default:
-                break
-            }
-        } catch {
-            // Fall through to raw text handling below.
+        guard let buffer = cell.bytes else { return nil }
+        if cell.format == .text {
+            return buffer.getString(at: buffer.readerIndex, length: buffer.readableBytes)
+                ?? byteaHex(buffer.readableBytesView)
         }
-        // Unknown types are requested in text format by the server; read directly.
-        if let buffer = cell.bytes, let text = buffer.getString(at: buffer.readerIndex, length: buffer.readableBytes) {
-            return text
-        }
-        return "<binary>"
+        return binaryText(cell.dataType, buffer)
     }
 
     private static func typeName(_ dataType: PostgresDataType) -> String {
