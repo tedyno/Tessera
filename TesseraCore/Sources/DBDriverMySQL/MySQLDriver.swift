@@ -415,17 +415,15 @@ public actor MySQLDriver: DatabaseDriver {
         return logger
     }()
 
-    private static func makeTLS(_ mode: TLSMode) -> TLSConfiguration? {
+    static func makeTLS(_ mode: TLSMode) -> TLSConfiguration? {
+        var config = TLSConfiguration.makeClientConfiguration()
         switch mode {
-        case .disable:
-            return nil
-        case .prefer, .require:
-            var config = TLSConfiguration.makeClientConfiguration()
-            config.certificateVerification = .none
-            return config
-        case .verifyCA, .verifyFull:
-            return .makeClientConfiguration()
+        case .disable: return nil
+        case .prefer, .require: config.certificateVerification = .none
+        case .verifyCA: config.certificateVerification = .noHostnameVerification
+        case .verifyFull: config.certificateVerification = .fullVerification
         }
+        return config
     }
 
     private static func text(_ data: MySQLData?) -> String? {

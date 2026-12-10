@@ -376,14 +376,22 @@ public actor PostgresDriver: DatabaseDriver {
     }
 
     private static func makeTLS(_ mode: TLSMode) -> PostgresClient.Configuration.TLS {
+        guard let configuration = tlsConfiguration(for: mode) else { return .disable }
+        return mode == .prefer ? .prefer(configuration) : .require(configuration)
+    }
+
+    /// libpq semantics: `prefer` and `require` only encrypt, `verify-ca` checks the
+    /// chain, `verify-full` also the hostname. NIOSSL defaults to full
+    /// verification, which made `require` reject self-signed server certificates.
+    static func tlsConfiguration(for mode: TLSMode) -> TLSConfiguration? {
+        var configuration = TLSConfiguration.makeClientConfiguration()
         switch mode {
-        case .disable:
-            return .disable
-        case .prefer:
-            return .prefer(.makeClientConfiguration())
-        case .require, .verifyCA, .verifyFull:
-            return .require(.makeClientConfiguration())
+        case .disable: return nil
+        case .prefer, .require: configuration.certificateVerification = .none
+        case .verifyCA: configuration.certificateVerification = .noHostnameVerification
+        case .verifyFull: configuration.certificateVerification = .fullVerification
         }
+        return configuration
     }
 
     /// Renders a cell to display text. `nil` means SQL NULL. Decoding is driven by

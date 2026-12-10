@@ -100,11 +100,11 @@ let package = Package(
         ),
         .testTarget(
             name: "DBDriverPostgresTests",
-            dependencies: ["DBDriverPostgres", "DBKit"]
+            dependencies: ["DBDriverPostgres", "DBKit", .product(name: "NIOSSL", package: "swift-nio-ssl")]
         ),
         .testTarget(
             name: "DBDriverMySQLTests",
-            dependencies: ["DBDriverMySQL", "DBKit"]
+            dependencies: ["DBDriverMySQL", "DBKit", .product(name: "NIOSSL", package: "swift-nio-ssl")]
         ),
         .testTarget(
             name: "DBDriverSQLiteTests",
