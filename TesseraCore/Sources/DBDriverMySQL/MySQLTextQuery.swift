@@ -142,8 +142,15 @@ struct MySQLServerError: Error, CustomStringConvertible {
     /// `KILL QUERY` answers the killed statement with this.
     var isInterruption: Bool { code == 1317 }
 
+    /// `CALL` of a procedure that SELECTs needs a client that takes several results, which
+    /// has to be said at login, where MySQLNIO doesn't let anyone in. The server's own
+    /// words ("can't return a result set in the given context") blame the procedure.
+    private var hint: String {
+        code == 1312 ? "\nTessera can't show the rows a procedure returns yet. One that only changes data works." : ""
+    }
+
     var description: String {
-        "\(message)\n(ERROR \(code)\(sqlState.map { ", SQLSTATE \($0)" } ?? ""))"
+        "\(message)\(hint)\n(ERROR \(code)\(sqlState.map { ", SQLSTATE \($0)" } ?? ""))"
     }
 }
 

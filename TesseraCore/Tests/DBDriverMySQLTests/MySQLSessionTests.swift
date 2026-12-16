@@ -121,6 +121,22 @@ class MySQLSessionTests: XCTestCase {
 
     /// `MODIFY COLUMN` replaces the whole definition, so what the user didn't touch has
     /// to be in the statement — checked by what the server says the column is after it.
+    func testProcedures() async throws {
+        for name in ["probe_rows", "probe_change"] { _ = try await driver.execute("DROP PROCEDURE IF EXISTS \(name)") }
+        _ = try await driver.execute("CREATE PROCEDURE probe_rows() SELECT 1")
+        _ = try await driver.execute("CREATE PROCEDURE probe_change() UPDATE session_probe SET name = 'called'")
+        _ = try await driver.execute("CALL probe_change()")
+        let changed = try await names(driver)
+        XCTAssertEqual(changed, ["called", "called"])
+        do {
+            _ = try await driver.execute("CALL probe_rows()")
+            XCTFail("returned rows")
+        } catch DatabaseError.queryFailed(let message) {
+            XCTAssertTrue(message.contains("Tessera can't show"), message)
+        }
+        for name in ["probe_rows", "probe_change"] { _ = try await driver.execute("DROP PROCEDURE \(name)") }
+    }
+
     func testChangingAColumnKeepsTheRestOfIt() async throws {
         _ = try await driver.execute("DROP TABLE IF EXISTS ddl_probe")
         _ = try await driver.execute("""
