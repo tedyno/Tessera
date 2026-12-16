@@ -14,13 +14,13 @@ public enum PlanParser {
         switch format {
         case .json:
             guard let text = jsonPayload(from: result) else { return nil }
-            guard let data = text.data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
             switch engine {
             case .postgres:
+                guard let data = text.data(using: .utf8),
+                      let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
                 return postgresPlan(json)
             case .mysql, .mariadb:
-                return mysqlPlan(json)
+                return JSONDocument(text, limit: maxPayloadBytes).flatMap(mysqlPlan)
             case .sqlite, .redis:
                 return nil
             }
@@ -131,32 +131,29 @@ public enum PlanParser {
 
     // MARK: - MySQL / MariaDB (EXPLAIN FORMAT=JSON, ANALYZE FORMAT=JSON)
 
-    /// Container keys that become labeled nodes, walked in this order so the
-    /// tree is deterministic despite JSON dictionaries being unordered.
-    private static let mysqlContainers: [(key: String, label: String)] = [
-        ("nested_loop", "Nested Loop"),
-        ("ordering_operation", "Ordering"),
-        ("grouping_operation", "Grouping"),
-        ("duplicates_removal", "Distinct"),
-        ("windowing", "Window"),
-        ("materialized_from_subquery", "Materialized Subquery"),
-        ("attached_subqueries", "Attached Subqueries"),
-        ("optimized_away_subqueries", "Optimized Away Subqueries"),
-        ("union_result", "Union"),
-        ("query_specifications", ""),
-        ("subqueries", "Subqueries"),
-        ("query_block", ""),
+    /// Containers that become labeled nodes. An empty label passes the children through.
+    private static let mysqlContainers: [String: String] = [
+        "nested_loop": "Nested Loop",
+        "ordering_operation": "Ordering",
+        "grouping_operation": "Grouping",
+        "duplicates_removal": "Distinct",
+        "windowing": "Window",
+        "materialized_from_subquery": "Materialized Subquery",
+        "attached_subqueries": "Attached Subqueries",
+        "optimized_away_subqueries": "Optimized Away Subqueries",
+        "union_result": "Union",
+        "query_specifications": "",
+        "subqueries": "Subqueries",
+        "query_block": "",
     ]
-    private static let mysqlContainerKeys = Set(mysqlContainers.map(\.key))
 
-    private static func mysqlPlan(_ json: Any) -> QueryPlan? {
-        guard let top = json as? [String: Any],
-              let block = top["query_block"] as? [String: Any] else { return nil }
+    private static func mysqlPlan(_ json: JSONDocument) -> QueryPlan? {
+        guard let block = json["query_block"], block.isObject else { return nil }
         var root = PlanNode(
             label: "Query Block",
-            estimatedCost: costInfo(block["cost_info"]),
-            actualTotalTimeMS: double(block["r_total_time_ms"]),
-            children: mysqlNodes(in: block))
+            estimatedCost: costInfo(block),
+            actualTotalTimeMS: block["r_total_time_ms"]?.double,
+            children: mysqlNodes(in: block.members))
         guard containsTable(root) else { return nil }
         // A block that only wraps a single operation reads better collapsed.
         if root.children.count == 1, root.estimatedCost == nil, root.actualTotalTimeMS == nil {
@@ -165,87 +162,72 @@ public enum PlanParser {
         return finish(root: root, planningTimeMS: nil, executionTimeMS: nil)
     }
 
-    /// Walks one JSON dictionary and returns the plan nodes found in it, in the
-    /// deterministic container order; unknown containers are descended without
-    /// creating a node so newer server versions still yield their tables.
-    private static func mysqlNodes(in dict: [String: Any]) -> [PlanNode] {
-        var nodes: [PlanNode] = []
-        if let table = dict["table"] as? [String: Any] {
-            nodes.append(mysqlTableNode(table))
+    /// The plan nodes found in an object, in the order the server lists them — which is
+    /// the order it joins them. MariaDB repeats the key `table` for every table of a
+    /// join. Unknown containers are descended without creating a node, so newer server
+    /// versions still yield their tables.
+    private static func mysqlNodes(in members: [JSONDocument.Member]) -> [PlanNode] {
+        members.flatMap { member -> [PlanNode] in
+            if member.key == "table", member.value.isObject { return [mysqlTableNode(member.value)] }
+            let inner = mysqlChildren(of: member.value)
+            guard let label = mysqlContainers[member.key], !label.isEmpty, !inner.isEmpty else { return inner }
+            return [PlanNode(label: label, children: inner)]
         }
-        for container in mysqlContainers where dict[container.key] != nil {
-            let inner = mysqlChildren(of: dict[container.key]!)
-            guard !inner.isEmpty else { continue }
-            if container.label.isEmpty {
-                nodes.append(contentsOf: inner)
-            } else {
-                nodes.append(PlanNode(label: container.label, children: inner))
-            }
-        }
-        // Generic descent through unknown containers (deterministic key order).
-        for key in dict.keys.sorted() {
-            guard key != "table", !mysqlContainerKeys.contains(key) else { continue }
-            if let value = dict[key] {
-                nodes.append(contentsOf: mysqlChildren(of: value))
-            }
-        }
-        return nodes
     }
 
-    private static func mysqlChildren(of value: Any) -> [PlanNode] {
-        if let dict = value as? [String: Any] { return mysqlNodes(in: dict) }
-        if let list = value as? [Any] {
-            return list.flatMap(mysqlChildren(of:))
+    private static func mysqlChildren(of value: JSONDocument) -> [PlanNode] {
+        switch value {
+        case .object(let members): mysqlNodes(in: members)
+        case .array(let elements): elements.flatMap(mysqlChildren(of:))
+        default: []
         }
-        return []
     }
 
     private static let mysqlConsumedKeys: Set<String> = [
         "table_name", "access_type", "key", "rows_examined_per_scan", "rows",
-        "r_rows", "r_total_time_ms", "cost_info", "attached_condition",
+        "r_rows", "r_total_time_ms", "cost_info", "cost", "attached_condition",
         "used_columns", "possible_keys", "key_length", "used_key_parts", "ref",
     ]
 
-    private static func mysqlTableNode(_ dict: [String: Any]) -> PlanNode {
-        let name = (dict["table_name"] as? String) ?? "?"
-        let access = dict["access_type"] as? String
-        let estimated = double(dict["rows_examined_per_scan"]) ?? double(dict["rows"])
-        let actual = double(dict["r_rows"])
+    private static func mysqlTableNode(_ table: JSONDocument) -> PlanNode {
+        let name = table["table_name"]?.string ?? "?"
+        let access = table["access_type"]?.string
+        let estimated = table["rows_examined_per_scan"]?.double ?? table["rows"]?.double
+        let actual = table["r_rows"]?.double
 
         var warnings: [PlanWarning] = []
         if access == "ALL", (actual ?? estimated ?? 0) >= 10_000 {
             warnings.append(.sequentialScan)
         }
-
-        var extra: [PlanField] = []
-        for (key, value) in dict {
-            guard !mysqlConsumedKeys.contains(key), !mysqlContainerKeys.contains(key) else { continue }
-            if let scalar = scalarText(value) { extra.append(PlanField(key: key, value: scalar)) }
-        }
-        extra.sort { $0.key < $1.key }
-
-        // Nested containers can live inside the table dict (materialized subqueries).
-        var inner = dict
-        for key in mysqlConsumedKeys { inner.removeValue(forKey: key) }
-        let children = mysqlNodes(in: inner)
+        let rest = table.members.filter { !mysqlConsumedKeys.contains($0.key) }
+        let extra = rest.compactMap { member in
+            member.value.scalarText.map { PlanField(key: member.key, value: $0) }
+        }.sorted { $0.key < $1.key }
 
         return PlanNode(
             label: access.map { "\(name) (\($0))" } ?? name,
-            relation: dict["key"] as? String,
-            detail: dict["attached_condition"] as? String,
+            relation: table["key"]?.string,
+            detail: table["attached_condition"]?.string,
             estimatedRows: estimated,
             actualRows: actual,
-            estimatedCost: costInfo(dict["cost_info"]),
-            actualTotalTimeMS: double(dict["r_total_time_ms"]),
+            estimatedCost: costInfo(table),
+            actualTotalTimeMS: table["r_total_time_ms"]?.double ?? mariaDBTableTime(table),
             warnings: warnings,
             extra: extra,
-            children: children)
+            // Nested containers can live inside the table (materialized subqueries).
+            children: mysqlNodes(in: rest))
     }
 
-    /// MySQL renders costs as strings inside cost_info; MariaDB as numbers.
-    private static func costInfo(_ value: Any?) -> Double? {
-        guard let dict = value as? [String: Any] else { return nil }
-        return double(dict["query_cost"]) ?? double(dict["read_cost"])
+    /// MariaDB 10.5 split a table's time into reading it and everything done per row.
+    private static func mariaDBTableTime(_ table: JSONDocument) -> Double? {
+        guard let reading = table["r_table_time_ms"]?.double else { return nil }
+        return reading + (table["r_other_time_ms"]?.double ?? 0)
+    }
+
+    /// MySQL renders costs as strings inside cost_info; MariaDB 11 as a number, `cost`.
+    private static func costInfo(_ object: JSONDocument) -> Double? {
+        let info = object["cost_info"]
+        return info?["query_cost"]?.double ?? info?["read_cost"]?.double ?? object["cost"]?.double
     }
 
     private static func containsTable(_ node: PlanNode) -> Bool {
@@ -406,6 +388,12 @@ public enum PlanParser {
             rows.append(Row(id: id, parent: parent, detail: detail))
         }
 
+        // `SCAN recent` reads rows the query itself put together, not a table.
+        let derived = Set(rows.compactMap { row -> String? in
+            let words = row.detail.split(separator: " ", maxSplits: 1)
+            return words.count == 2 && ["CO-ROUTINE", "MATERIALIZE"].contains(words[0]) ? String(words[1]) : nil
+        })
+
         // Guards corrupt input (duplicate ids forming a cycle) from recursing
         // forever — real EXPLAIN QUERY PLAN ids are unique and increasing.
         func node(for row: Row, seen: Set<Int>) -> PlanNode {
@@ -415,10 +403,7 @@ public enum PlanParser {
                 .filter { $0.parent == row.id && !seen.contains($0.id) }
                 .map { node(for: $0, seen: seen) }
             var warnings: [PlanWarning] = []
-            let upper = row.detail.uppercased()
-            if upper.hasPrefix("SCAN "), !upper.contains("USING INDEX") {
-                warnings.append(.sequentialScan)
-            }
+            if isSQLiteTableScan(row.detail, derived: derived) { warnings.append(.sequentialScan) }
             return PlanNode(label: row.detail, warnings: warnings, children: children)
         }
 
@@ -427,6 +412,20 @@ public enum PlanParser {
         guard !tops.isEmpty else { return nil }
         let root = tops.count == 1 ? tops[0] : PlanNode(label: "Query Plan", children: tops)
         return finish(root: root, planningTimeMS: nil, executionTimeMS: nil)
+    }
+
+    /// Whether a plan row reads a table from end to end. Scans of an index, a virtual
+    /// table, a constant, a subquery or a CTE aren't a missing index.
+    private static func isSQLiteTableScan(_ detail: String, derived: Set<String>) -> Bool {
+        guard detail.hasPrefix("SCAN ") else { return false }
+        let source = detail.dropFirst(5)
+        let words = source.split(separator: " ").map(String.init)
+        guard let first = words.first, !source.hasPrefix("("), !derived.contains(String(source)) else { return false }
+        // `SCAN 2-ROW VALUES CLAUSE`, `SCAN 3 CONSTANT ROWS`, `SCAN CONSTANT ROW`
+        if words.suffix(2) == ["VALUES", "CLAUSE"] || words.contains("CONSTANT") { return false }
+        return !derived.contains(first)
+            && !source.contains(" VIRTUAL TABLE ")
+            && !source.contains(" USING ")
     }
 
     // MARK: - Shared post-pass

@@ -12,7 +12,7 @@ public enum JSONText {
 
     /// Formatting bails out once the output grows past this, so a pathologically
     /// deep document (whose indentation is quadratic in depth) can't balloon.
-    private static let outputLimit = 2_000_000
+    public static let outputLimit = 2_000_000
 
     public struct Token: Equatable, Sendable {
         public enum Kind: Equatable, Sendable {
@@ -48,17 +48,20 @@ public enum JSONText {
     /// Best-effort scan; nil only above `sizeLimit`. Invalid text still yields the
     /// tokens up to the error with `isValid == false`, so a document being edited
     /// keeps its tolerant highlighting.
-    public static func scan(_ text: String) -> ScanResult? {
+    public static func scan(_ text: String) -> ScanResult? { scan(text, limit: sizeLimit) }
+
+    static func scan(_ text: String, limit: Int) -> ScanResult? {
         let units = Array(text.utf16)
-        guard units.count <= sizeLimit else { return nil }
+        guard units.count <= limit else { return nil }
         var scanner = Scanner(units: units)
         return scanner.scan()
     }
 
     /// The text re-indented one value per line, or nil when it isn't a complete
-    /// JSON object/array (or would format beyond `outputLimit`).
-    public static func prettyPrinted(_ text: String, indent: String = "  ") -> String? {
-        guard let result = scan(text), result.isValid, result.isContainer else { return nil }
+    /// JSON object/array, is larger than `limit` or would format beyond `outputLimit`.
+    public static func prettyPrinted(_ text: String, indent: String = "  ",
+                                     limit: Int = sizeLimit) -> String? {
+        guard let result = scan(text, limit: limit), result.isValid, result.isContainer else { return nil }
         let source = text as NSString
         let indentLength = indent.utf16.count
         var out = ""

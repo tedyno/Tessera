@@ -191,6 +191,29 @@ final class PlanParserTests: XCTestCase {
         XCTAssertTrue(table.warnings.contains { if case .rowsMisestimate = $0 { true } else { false } })
     }
 
+    /// What MariaDB 10.4 sends: one `table` key per joined table.
+    func testMariaDBJoinKeepsEveryTable() throws {
+        let plan = try XCTUnwrap(PlanParser.parse(result: jsonResult("""
+        {"query_block": {"select_id": 1, "r_total_time_ms": 2.0, "filesort": {"temporary_table": {
+            "table": {"table_name": "a", "access_type": "ALL", "rows": 900, "r_rows": 900, "r_total_time_ms": 0.5},
+            "block-nl-join": {"table": {"table_name": "c", "access_type": "ALL", "rows": 5}},
+            "table": {"table_name": "b", "access_type": "eq_ref", "key": "PRIMARY", "rows": 1}}}}}
+        """), format: .json, engine: .mariadb))
+        XCTAssertEqual(plan.root.children.map(\.label), ["a (ALL)", "c (ALL)", "b (eq_ref)"])
+    }
+
+    func testMariaDB11TimesAndCosts() throws {
+        let plan = try XCTUnwrap(PlanParser.parse(result: jsonResult("""
+        {"query_block": {"cost": 0.5, "r_total_time_ms": 3.0, "nested_loop": [
+            {"table": {"table_name": "a", "access_type": "ALL", "cost": 0.2, "rows": 9, "r_rows": 9,
+                       "r_table_time_ms": 1.5, "r_other_time_ms": 0.5}}]}}
+        """), format: .json, engine: .mariadb))
+        XCTAssertEqual(plan.root.estimatedCost, 0.5)
+        let table = try XCTUnwrap(plan.root.children.first?.children.first)
+        XCTAssertEqual(table.estimatedCost, 0.2)
+        XCTAssertEqual(table.actualTotalTimeMS, 2.0)
+    }
+
     func testMySQLPlanWithoutTablesFallsBack() {
         let plan = PlanParser.parse(result: jsonResult("""
         {"query_block": {"select_id": 1, "message": "No tables used"}}
@@ -300,6 +323,25 @@ final class PlanParserTests: XCTestCase {
         XCTAssertTrue(search.label.hasPrefix("SEARCH users"))
         XCTAssertTrue(search.warnings.isEmpty)
         XCTAssertFalse(plan!.isAnalyzed)
+    }
+
+    func testSQLiteWarnsOnlyAboutTableScans() {
+        func warns(_ details: String...) -> Bool {
+            let rows = details.enumerated().map { [Cell("\($0 + 1)"), Cell("0"), Cell("0"), Cell($1)] }
+            let columns = ["id", "parent", "notused", "detail"].map { ColumnDescriptor(name: $0, typeName: "int") }
+            let plan = PlanParser.parse(result: QueryResult(columns: columns, rows: rows, isTruncated: false),
+                                        format: .sqliteQueryPlan, engine: .sqlite)
+            let root = plan!.root
+            return (root.children.isEmpty ? [root] : root.children).contains { $0.warnings.contains(.sequentialScan) }
+        }
+        XCTAssertTrue(warns("SCAN t"))
+        XCTAssertTrue(warns("SCAN order details"))
+        for detail in ["SCAN t USING COVERING INDEX ti", "SCAN t USING INDEX ti", "SCAN (subquery-1)",
+                       "SCAN CONSTANT ROW", "SCAN 2-ROW VALUES CLAUSE", "SCAN json_each VIRTUAL TABLE INDEX 1:"] {
+            XCTAssertFalse(warns(detail), detail)
+        }
+        XCTAssertFalse(warns("MATERIALIZE recent", "SCAN recent"))
+        XCTAssertFalse(warns("CO-ROUTINE recent", "SCAN recent AS r"))
     }
 
     // MARK: Failure modes

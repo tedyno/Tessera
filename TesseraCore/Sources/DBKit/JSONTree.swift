@@ -36,47 +36,42 @@ public struct JSONTreeNode: Identifiable {
     /// handles those better than a tree ever would. Returns nil for non-JSON, a
     /// scalar, or an over-budget document.
     public static func parse(_ text: String) -> JSONTreeNode? {
-        guard text.count <= 256_000,
-              let first = text.trimmingCharacters(in: .whitespacesAndNewlines).first,
-              first == "{" || first == "[",
-              let data = text.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        guard let document = JSONDocument(text) else { return nil }
+        switch document {
+        case .object, .array: break
+        default: return nil
+        }
         var budget = 4000
-        return build(object, key: nil, budget: &budget)
+        return build(document, key: nil, budget: &budget)
     }
 
-    private static func build(_ any: Any, key: String?, budget: inout Int) -> JSONTreeNode? {
+    /// Nil as soon as the budget runs out: a tree missing some of its nodes would pass
+    /// for the whole document.
+    private static func build(_ value: JSONDocument, key: String?, budget: inout Int) -> JSONTreeNode? {
         guard budget > 0 else { return nil }
         budget -= 1
-        switch any {
-        case let dictionary as [String: Any]:
-            var node = JSONTreeNode(key: key, value: .object(count: dictionary.count))
-            for name in dictionary.keys.sorted() {
-                if let child = build(dictionary[name]!, key: name, budget: &budget) {
-                    node.children.append(child)
-                }
+        switch value {
+        case .object(let members):
+            var node = JSONTreeNode(key: key, value: .object(count: members.count))
+            // The offset keeps repeated keys in their order.
+            for (_, member) in members.enumerated().sorted(by: {
+                ($0.element.key, $0.offset) < ($1.element.key, $1.offset)
+            }) {
+                guard let child = build(member.value, key: member.key, budget: &budget) else { return nil }
+                node.children.append(child)
             }
             return node
-        case let array as [Any]:
-            var node = JSONTreeNode(key: key, value: .array(count: array.count))
-            for (index, element) in array.enumerated() {
-                if let child = build(element, key: "[\(index)]", budget: &budget) {
-                    node.children.append(child)
-                }
+        case .array(let elements):
+            var node = JSONTreeNode(key: key, value: .array(count: elements.count))
+            for (index, element) in elements.enumerated() {
+                guard let child = build(element, key: "[\(index)]", budget: &budget) else { return nil }
+                node.children.append(child)
             }
             return node
-        case let number as NSNumber:
-            // NSNumber wraps booleans too; CFBoolean is the reliable tell.
-            if CFGetTypeID(number) == CFBooleanGetTypeID() {
-                return JSONTreeNode(key: key, value: .bool(number.boolValue))
-            }
-            return JSONTreeNode(key: key, value: .number(number.stringValue))
-        case let string as String:
-            return JSONTreeNode(key: key, value: .string(string))
-        case is NSNull:
-            return JSONTreeNode(key: key, value: .null)
-        default:
-            return nil
+        case .number(let text): return JSONTreeNode(key: key, value: .number(text))
+        case .bool(let flag): return JSONTreeNode(key: key, value: .bool(flag))
+        case .string(let text): return JSONTreeNode(key: key, value: .string(text))
+        case .null: return JSONTreeNode(key: key, value: .null)
         }
     }
 }

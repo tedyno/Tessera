@@ -48,22 +48,12 @@ struct ValueInspectorPanel: View {
         .background(.ultraThinMaterial)
     }
 
-    /// Pretty-prints a value that is valid JSON; otherwise returns it unchanged.
-    /// The whitespace-only formatter first, so key order and number spelling stay
-    /// as stored. It declines above `JSONText.sizeLimit` — and so does the tree —
-    /// which is exactly where an unformatted single line is least readable, so a
-    /// huge document still falls back to `JSONSerialization` (reordered keys, but
-    /// indented) rather than to one endless line.
+    /// Pretty-prints a value that is valid JSON; otherwise returns it unchanged. Only
+    /// whitespace ever changes, so what is shown is what is stored. The tree gives up
+    /// at `JSONText.sizeLimit`, which is where an unformatted single line is least
+    /// readable, hence the higher limit here.
     private func inspectorText(_ raw: String) -> String {
-        if let pretty = JSONText.prettyPrinted(raw) { return pretty }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.first == "{" || trimmed.first == "[",
-              let data = trimmed.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data),
-              let pretty = try? JSONSerialization.data(withJSONObject: object,
-                                                       options: [.prettyPrinted, .sortedKeys]),
-              let string = String(data: pretty, encoding: .utf8) else { return raw }
-        return string
+        JSONText.prettyPrinted(raw, limit: JSONText.outputLimit) ?? raw
     }
 
     private func copyToPasteboard(_ string: String) {
