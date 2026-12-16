@@ -128,9 +128,14 @@ final class ConnectionTester {
                 case .postgres: PostgresDriver()
                 case .mysql, .mariadb: MySQLDriver()
                 case .sqlite: SQLiteDriver()
-            case .redis: RedisDriver()
+                case .redis: RedisDriver()
                 }
-                try await driver.connect(profile: profile, secrets: secrets, endpoint: target)
+                do {
+                    try await driver.connect(profile: profile, secrets: secrets, endpoint: target)
+                } catch {
+                    await driver.close()
+                    throw error
+                }
                 let version = (try? await driver.serverVersion()) ?? ""
                 await driver.close()
                 return version

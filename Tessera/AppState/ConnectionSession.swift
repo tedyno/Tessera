@@ -158,6 +158,7 @@ final class ConnectionSession: Identifiable {
                 opened.tunnel = tunnel
                 self.tunnel = tunnel   // stored first so a timeout can still tear it down
                 endpoint = try await withTimeout(Self.stageTimeout) {
+                    // Closes itself when it finds the time is up.
                     try await tunnel.start(
                         ssh: ssh, secrets: secrets,
                         remoteHost: profile.host, remotePort: profile.port)
@@ -193,6 +194,7 @@ final class ConnectionSession: Identifiable {
                         detail: Self.connectDetail(effective, endpoint: endpoint, secrets: secrets))
             try await withTimeout(Self.stageTimeout) {
                 try await driver.connect(profile: effective, secrets: secrets, endpoint: endpoint)
+                if Task.isCancelled { await driver.close() }   // too late, nobody is waiting
             }
             guard epoch == connectionEpoch else { throw CancellationError() }
             syntax = await driver.syntax()
@@ -216,6 +218,16 @@ final class ConnectionSession: Identifiable {
                 return
             }
             if let mismatch = error as? SSHHostKeyMismatchError { hostKeyMismatch = mismatch }
+            let endpoint = self.endpoint
+            // Half a connection is no use: without this the tunnel outlives the failure.
+            let doomed = opened
+            driver = nil
+            tunnel = nil
+            self.endpoint = nil
+            Task {
+                await doomed.driver?.close()
+                await doomed.tunnel?.stop()
+            }
             status = .failed(Self.message(for: error))
             // The status bar gets one line; the log gets everything.
             log?.record(profile.name, .connect, Self.message(for: error), isError: true,

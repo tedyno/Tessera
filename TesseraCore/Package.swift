@@ -96,7 +96,9 @@ let package = Package(
         ),
         .testTarget(
             name: "DBTunnelTests",
-            dependencies: ["DBTunnel", "DBKit", "DBDriverPostgres"]
+            dependencies: ["DBTunnel", "DBKit", "DBDriverPostgres", "DBDriverMySQL",
+                           .product(name: "Citadel", package: "Citadel")],
+            swiftSettings: [.swiftLanguageMode(.v5)]   // the test's own channel handlers
         ),
         .testTarget(
             name: "DBDriverPostgresTests",

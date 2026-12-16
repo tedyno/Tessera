@@ -58,14 +58,16 @@ public struct SSHHostKeyMismatchError: Error, Sendable {
 /// Read-only view of `~/.ssh/known_hosts`: a host the user already trusts via
 /// plain `ssh` should connect without a fresh TOFU entry. Supports plain,
 /// `[host]:port`, globbed (`*`/`?`), negated (`!`) and hashed (`|1|…`) host
-/// patterns; `@revoked` / `@cert-authority` lines are skipped (those hosts fall
-/// through to the TOFU store).
+/// patterns, and `@revoked` keys; `@cert-authority` lines are skipped (those hosts
+/// fall through to the TOFU store).
 public struct SSHKnownHosts: Sendable {
     public enum Verdict: Equatable, Sendable {
         /// An entry matches host and key exactly.
         case trusted
         /// An entry matches the host and algorithm but carries a different key.
         case mismatch(expectedFingerprint: String)
+        /// The file says never to accept this key.
+        case revoked
         /// No entry applies to this host.
         case unknown
     }
@@ -74,6 +76,7 @@ public struct SSHKnownHosts: Sendable {
         var patterns: [String]
         var algorithm: String
         var keyBase64: String
+        var isRevoked: Bool
     }
 
     private var entries: [Entry] = []
@@ -81,12 +84,15 @@ public struct SSHKnownHosts: Sendable {
     public init(text: String) {
         for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard !line.isEmpty, !line.hasPrefix("#"), !line.hasPrefix("@") else { continue }
-            let fields = line.split(separator: " ", omittingEmptySubsequences: true)
+            guard !line.isEmpty, !line.hasPrefix("#") else { continue }
+            var fields = line.split(whereSeparator: \.isWhitespace)
+            let isRevoked = fields[0] == "@revoked"
+            if isRevoked { fields.removeFirst() } else if fields[0].hasPrefix("@") { continue }
             guard fields.count >= 3 else { continue }
             entries.append(Entry(patterns: fields[0].split(separator: ",").map(String.init),
                                  algorithm: String(fields[1]),
-                                 keyBase64: String(fields[2])))
+                                 keyBase64: String(fields[2]),
+                                 isRevoked: isRevoked))
         }
     }
 
@@ -102,8 +108,10 @@ public struct SSHKnownHosts: Sendable {
     public func evaluate(host: String, port: Int, algorithm: String,
                          keyBase64: String) -> Verdict {
         let token = SSHHostKeys.hostToken(host: host, port: port)
+        let applying = entries.filter { Self.matches(patterns: $0.patterns, hostToken: token) }
+        if applying.contains(where: { $0.isRevoked && $0.keyBase64 == keyBase64 }) { return .revoked }
         var sawSameAlgorithm: String?
-        for entry in entries where Self.matches(patterns: entry.patterns, hostToken: token) {
+        for entry in applying where !entry.isRevoked {
             if entry.keyBase64 == keyBase64 { return .trusted }
             if entry.algorithm == algorithm, sawSameAlgorithm == nil {
                 sawSameAlgorithm = entry.keyBase64
@@ -156,15 +164,19 @@ public struct SSHHostKeyRecord: Codable, Sendable, Equatable {
     public var algorithm: String
     public var keyBase64: String
     public var firstSeen: Date
+    /// The user was told this key contradicts the one known before, and accepted it.
+    /// Optional, so files written before it existed still decode.
+    public var isConfirmed: Bool?
 
     public var fingerprint: String {
         Data(base64Encoded: keyBase64).map { SSHHostKeys.fingerprint(ofBlob: $0) } ?? ""
     }
 
-    public init(algorithm: String, keyBase64: String, firstSeen: Date) {
+    public init(algorithm: String, keyBase64: String, firstSeen: Date, isConfirmed: Bool? = nil) {
         self.algorithm = algorithm
         self.keyBase64 = keyBase64
         self.firstSeen = firstSeen
+        self.isConfirmed = isConfirmed
     }
 }
 
@@ -217,7 +229,7 @@ public struct SSHHostKeyStore: Sendable {
     public func replace(host: String, port: Int, algorithm: String, keyBase64: String) {
         var all = load()
         all[key(host, port)] = SSHHostKeyRecord(algorithm: algorithm, keyBase64: keyBase64,
-                                                firstSeen: Date())
+                                                firstSeen: Date(), isConfirmed: true)
         save(all)
     }
 

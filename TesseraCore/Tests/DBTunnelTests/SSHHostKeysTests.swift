@@ -106,14 +106,17 @@ final class SSHHostKeysTests: XCTestCase {
                                       algorithm: "ssh-ed25519", keyBase64: key), .unknown)
     }
 
-    func testCommentsAndMarkersAreSkipped() {
+    func testCommentsAndMarkers() {
         let key = blob(algorithm: "ssh-ed25519").base64EncodedString()
         let hosts = knownHosts([
             "# a comment",
-            "@revoked db.example.com ssh-ed25519 \(key)",
+            "@revoked\tdb.example.com  ssh-ed25519 \(key)",
+            "@cert-authority *.example.com ssh-ed25519 \(key)",
             "",
         ])
         XCTAssertEqual(hosts.evaluate(host: "db.example.com", port: 22,
+                                      algorithm: "ssh-ed25519", keyBase64: key), .revoked)
+        XCTAssertEqual(hosts.evaluate(host: "other.example.com", port: 22,
                                       algorithm: "ssh-ed25519", keyBase64: key), .unknown)
     }
 
