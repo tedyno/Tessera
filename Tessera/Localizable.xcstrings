@@ -7866,6 +7866,17 @@
           }
         }
       }
+    },
+    "Press Refresh to load the data.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Data načtete tlačítkem Obnovit."
+          }
+        }
+      }
     }
   },
   "version": "1.0"

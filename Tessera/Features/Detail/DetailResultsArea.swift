@@ -83,7 +83,9 @@ struct DetailResultsArea: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ContentUnavailableView("No results", systemImage: "tablecells",
-                                   description: Text("Press Run to execute the query."))
+                                   description: tab.kind == .console
+                                       ? Text("Press Run to execute the query.")
+                                       : Text("Press Refresh to load the data."))
         }
     }
 
