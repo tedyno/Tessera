@@ -95,7 +95,7 @@ public actor MySQLDriver: DatabaseDriver {
             // The shared singleton group, so no per-connection threads leak.
             connection = try await MySQLConnection.connect(
                 to: address,
-                username: target.profile.username,
+                username: loginName(for: target),
                 database: target.profile.database,
                 password: target.secrets.databasePassword,
                 tlsConfiguration: makeTLS(mode),
@@ -116,6 +116,22 @@ public actor MySQLDriver: DatabaseDriver {
             }
         }
         return connection
+    }
+
+    /// The user name to log in with — for an account without a password, followed by the
+    /// rest of the login packet.
+    ///
+    /// The server lets such an account in only when the client sends an empty
+    /// authentication response, but MySQLNIO always sends a digest to the plugin MySQL 8
+    /// defaults to, which turned away every `root` of a fresh Homebrew install. The packet
+    /// is NUL-separated and the server ignores what follows its last field, so the fields
+    /// given here replace the ones MySQLNIO appends. An account that uses another plugin
+    /// makes the server ask again, and MySQLNIO answers that one right.
+    private static func loginName(for target: Target) -> String {
+        let name = target.profile.username
+        guard target.secrets.databasePassword?.isEmpty ?? true else { return name }
+        let emptyResponse = "\0"   // its length, zero
+        return name + "\0" + emptyResponse + target.profile.database + "\0" + "caching_sha2_password"
     }
 
     /// Name resolution blocks, so it runs off the cooperative pool.

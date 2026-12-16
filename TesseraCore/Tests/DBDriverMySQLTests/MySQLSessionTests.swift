@@ -355,6 +355,33 @@ class MySQLSessionTests: XCTestCase {
         XCTAssertEqual(after, ["a", "b"])
     }
 
+    func testAccountWithoutAPassword() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let user = env["\(prefix)_EMPTY_USER"] else {
+            throw XCTSkip("Set \(prefix)_EMPTY_USER to an account without a password")
+        }
+        let port = Int(env["\(prefix)_PORT"] ?? "3306") ?? 3306
+        func profile(_ user: String, _ tls: TLSMode) -> ConnectionProfile {
+            ConnectionProfile(name: "empty", kind: kind, host: env["\(prefix)_HOST"]!, port: port,
+                              database: env["\(prefix)_DB"]!, username: user, tlsMode: tls)
+        }
+        let endpoint = NetworkEndpoint(host: env["\(prefix)_HOST"]!, port: port)
+        for tls in [TLSMode.disable, .prefer] {
+            let session = MySQLDriver()
+            try await session.connect(profile: profile(user, tls), secrets: Secrets(databasePassword: ""), endpoint: endpoint)
+            let who = try await session.execute("SELECT CURRENT_USER(), DATABASE()")
+            XCTAssertEqual(who.rows[0].map(\.text), ["\(user)@%", env["\(prefix)_DB"]!])
+            await session.close()
+        }
+        // An account that has one stays shut.
+        do {
+            try await MySQLDriver().connect(profile: profile(env["\(prefix)_USER"]!, .disable), secrets: Secrets(), endpoint: endpoint)
+            XCTFail("logged in without the password")
+        } catch DatabaseError.connectionFailed(let message) {
+            XCTAssertTrue(message.contains("1045"), message)
+        }
+    }
+
     func testRequiredTLSNeverFallsBackToPlainText() async throws {
         let env = ProcessInfo.processInfo.environment
         let port = Int(env["\(prefix)_PORT"] ?? "3306") ?? 3306
