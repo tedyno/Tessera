@@ -5,7 +5,7 @@ import Foundation
 /// what is left out (a default, `AUTO_INCREMENT`, a comment) is gone.
 public struct MySQLColumnDefinition: Equatable, Sendable {
     /// `decimal(10,2) unsigned`
-    let type: String
+    public let type: String
     /// `CHARACTER SET … COLLATE …`, only of text types.
     let charset: String
     /// Everything else, without the `NULL` or `NOT NULL`.

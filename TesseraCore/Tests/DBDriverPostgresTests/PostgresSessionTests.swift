@@ -334,6 +334,21 @@ final class PostgresSessionTests: XCTestCase {
         XCTAssertEqual(result.columns.first?.origin, shapes.serverID.map(ColumnOrigin.id))
     }
 
+    /// What the change-type sheet starts from; a bare `numeric` there would drop the scale.
+    func testColumnTypeQueryKeepsLengthAndPrecision() async throws {
+        _ = try await driver.execute("""
+            CREATE TABLE session_test."Odd ""T'able" ("it's" numeric(10,2), name varchar(20), tags text[], at timestamptz(3))
+            """)
+        for (column, type) in ["it's": "numeric(10,2)", "name": "character varying(20)",
+                               "tags": "text[]", "at": "timestamp(3) with time zone"] {
+            let query = SchemaDDL.columnTypeQuery(column, table: "Odd \"T'able", schema: "session_test")
+            let found = try await driver.execute(query)
+            XCTAssertEqual(found.rows.first?.first?.text, type, column)
+        }
+        let missing = try await driver.execute(SchemaDDL.columnTypeQuery("gone", table: "probe", schema: "session_test"))
+        XCTAssertTrue(missing.rows.isEmpty)
+    }
+
     /// `information_schema` hides keys from a role that may only read.
     func testReadingRoleSeesKeys() async throws {
         _ = try? await driver.execute("DROP OWNED BY session_reader")

@@ -89,6 +89,17 @@ public enum SchemaDDL {
             ? "SHOW CREATE TABLE \(qualified(schema: schema, table: table, for: engine))" : nil
     }
 
+    /// Reads a Postgres column's type with its length or precision, which the schema tree
+    /// leaves out.
+    public static func columnTypeQuery(_ column: String, table: String, schema: String?) -> String {
+        func literal(_ text: String) -> String { SQLTypes.literal(text, typeName: "text", dialect: DatabaseKind.postgres.dialect) }
+        return """
+            SELECT pg_catalog.format_type(atttypid, atttypmod) FROM pg_catalog.pg_attribute \
+            WHERE attrelid = \(literal(qualified(schema: schema, table: table, for: .postgres)))::regclass \
+            AND attname = \(literal(column)) AND NOT attisdropped
+            """
+    }
+
     /// A type for a new table's generated key.
     public static func autoIncrementType(for engine: DatabaseKind) -> String {
         switch engine {

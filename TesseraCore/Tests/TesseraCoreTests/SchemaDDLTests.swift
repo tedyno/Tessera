@@ -82,6 +82,12 @@ final class SchemaDDLTests: XCTestCase {
         XCTAssertNil(SchemaDDL.setColumnNullability("price", isNullable: true, schema: nil, table: "t", for: .mysql))
     }
 
+    func testColumnTypeQueryQuotesNames() {
+        let sql = SchemaDDL.columnTypeQuery("it's", table: "T", schema: "s")
+        XCTAssertTrue(sql.contains(#"'"s"."T"'::regclass"#), sql)
+        XCTAssertTrue(sql.contains("attname = 'it''s'"), sql)
+    }
+
     func testDropView() {
         XCTAssertEqual(SchemaDDL.dropView(name: "v", schema: "s", isMaterialized: false, for: .postgres), #"DROP VIEW "s"."v";"#)
         XCTAssertEqual(SchemaDDL.dropView(name: "v", schema: "s", isMaterialized: true, for: .postgres),
