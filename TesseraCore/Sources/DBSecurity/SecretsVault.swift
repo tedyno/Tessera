@@ -50,14 +50,14 @@ public struct SecretsVault: Codable, Sendable, Equatable {
 
     public func contains(_ account: String) -> Bool { entries[account] != nil }
 
-    /// Applies an update with the same rules the per-item store used: `nil` leaves a
-    /// field untouched, an empty string clears it.
-    public mutating func apply(_ secrets: Secrets, for account: String) {
-        var stored = entries[account] ?? StoredSecrets()
-        Self.assign(secrets.databasePassword, to: &stored.databasePassword)
-        Self.assign(secrets.sshPassword, to: &stored.sshPassword)
-        Self.assign(secrets.sshPassphrase, to: &stored.sshPassphrase)
-        if stored.isEmpty { entries[account] = nil } else { entries[account] = stored }
+    /// Replaces a profile's secrets. A missing or empty one is not stored — what is left
+    /// out must not linger, or a password would follow the connection to a new server.
+    public mutating func set(_ secrets: Secrets, for account: String) {
+        func kept(_ value: String?) -> String? { value?.isEmpty == true ? nil : value }
+        let stored = StoredSecrets(databasePassword: kept(secrets.databasePassword),
+                                   sshPassword: kept(secrets.sshPassword),
+                                   sshPassphrase: kept(secrets.sshPassphrase))
+        entries[account] = stored.isEmpty ? nil : stored
     }
 
     /// Seeds an entry that came from the old per-item storage, without overwriting
@@ -68,9 +68,4 @@ public struct SecretsVault: Codable, Sendable, Equatable {
     }
 
     public mutating func remove(_ account: String) { entries[account] = nil }
-
-    private static func assign(_ value: String?, to field: inout String?) {
-        guard let value else { return }        // untouched
-        field = value.isEmpty ? nil : value    // empty clears
-    }
 }

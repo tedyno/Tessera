@@ -11,7 +11,7 @@ import DBKit
 /// migrated on first read, one connection at a time, so nobody faces a wall of
 /// prompts at launch.
 public final class ProfileSecretsStore: @unchecked Sendable {
-    private let keychain: KeychainStore
+    private let keychain: any SecretStorage
     /// The vault's own account name. Not a valid UUID, so it can never collide with
     /// a profile's `keychainAccount`.
     private let vaultAccount = "vault.v1"
@@ -21,7 +21,7 @@ public final class ProfileSecretsStore: @unchecked Sendable {
     /// every write is read-modify-write and must not race.
     private var cached: SecretsVault?
 
-    public init(keychain: KeychainStore = KeychainStore()) {
+    public init(keychain: any SecretStorage = KeychainStore()) {
         self.keychain = keychain
     }
 
@@ -29,29 +29,44 @@ public final class ProfileSecretsStore: @unchecked Sendable {
 
     private func loadVault() throws -> SecretsVault {
         if let cached { return cached }
-        guard let json = try keychain.get(account: vaultAccount),
-              let data = json.data(using: .utf8),
-              let vault = try? JSONDecoder().decode(SecretsVault.self, from: data) else {
+        guard let json = try keychain.get(account: vaultAccount) else {
             let empty = SecretsVault()
             cached = empty
             return empty
         }
+        guard let vault = try? JSONDecoder().decode(SecretsVault.self, from: Data(json.utf8))
+        else { throw KeychainError.unreadable }
         cached = vault
         return vault
     }
 
     private func saveVault(_ vault: SecretsVault) throws {
-        let data = try JSONEncoder().encode(vault)
-        try keychain.set(String(decoding: data, as: UTF8.self), account: vaultAccount)
+        let previous = cached
+        do {
+            try keychain.set(Self.json(vault), account: vaultAccount)
+        } catch {
+            // Replacing an item deletes it first, so a write that failed halfway would
+            // have taken everybody's passwords with it.
+            if let previous, !previous.entries.isEmpty {
+                try? keychain.set(Self.json(previous), account: vaultAccount)
+            }
+            throw error
+        }
         cached = vault
+    }
+
+    private static func json(_ vault: SecretsVault) throws -> String {
+        String(decoding: try JSONEncoder().encode(vault), as: UTF8.self)
     }
 
     // MARK: API
 
+    /// Makes `secrets` everything that is stored for the profile; what they leave out is
+    /// forgotten.
     public func save(for profile: ConnectionProfile, secrets: Secrets) throws {
         try lock.withLock {
             var vault = try loadVault()
-            vault.apply(secrets, for: profile.keychainAccount)
+            vault.set(secrets, for: profile.keychainAccount)
             try saveVault(vault)
             // Anything left in the old items would shadow nothing, but it would keep
             // prompting; drop it now that the vault is authoritative.
@@ -65,7 +80,7 @@ public final class ProfileSecretsStore: @unchecked Sendable {
         guard !entries.isEmpty else { return }
         try lock.withLock {
             var vault = try loadVault()
-            for (profile, secrets) in entries { vault.apply(secrets, for: profile.keychainAccount) }
+            for (profile, secrets) in entries { vault.set(secrets, for: profile.keychainAccount) }
             try saveVault(vault)
         }
     }

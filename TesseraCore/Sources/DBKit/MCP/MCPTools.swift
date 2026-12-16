@@ -147,17 +147,17 @@ enum MCPTools {
 
         tool(name: "update_connection", behavior: .destructive, alwaysAsk: true,
              description: "Change an existing connection. The password cannot be changed here, "
-                        + "and MCP access flags are left alone. Changing the host, port, database, "
-                        + "or user points the connection somewhere else, so the stored password is "
-                        + "discarded and the user is asked for it again on the next connect.",
+                        + "and MCP access can't be granted. Changing the host, port, database or "
+                        + "user, or weakening TLS, points the connection somewhere else, so the "
+                        + "stored password and MCP access are dropped until the user sets them again.",
              properties: ["connection_id": stringSchema("Connection id from list_organizer."),
                           "name": stringSchema("New display name."),
                           "host": stringSchema("New host."),
                           "port": integerSchema("New port."),
                           "database": stringSchema("New database."),
                           "user": stringSchema("New user."),
-                          "tls": stringSchema("New TLS mode."),
-                          "read_only": booleanSchema("Mark the connection read-only."),
+                          "tls": stringSchema("New TLS mode: disable, prefer, require, verify-ca or verify-full."),
+                          "read_only": booleanSchema("True marks the connection read-only. Only the user can lift that."),
                           "color": stringSchema("Dot colour, or empty to clear.")],
              required: ["connection_id"]),
 

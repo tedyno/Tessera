@@ -112,6 +112,13 @@ public struct ConnectionProfile: Codable, Sendable, Identifiable, Hashable {
     /// may only read from it.
     public var isReadOnly: Bool { readOnly ?? false }
 
+    /// Whether opening `other` gets to the same place the same way, so that a connection
+    /// opened with one still stands for the other.
+    public func opensLike(_ other: ConnectionProfile) -> Bool {
+        kind == other.kind && host == other.host && port == other.port && database == other.database
+            && username == other.username && tlsMode == other.tlsMode && ssh == other.ssh
+    }
+
     /// Whether an MCP client may see and read this connection at all.
     public var allowsMCPRead: Bool { mcpRead ?? mcpAccess ?? false }
 

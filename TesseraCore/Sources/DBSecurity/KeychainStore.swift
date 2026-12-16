@@ -7,12 +7,36 @@ public enum KeychainError: Error, Sendable, Equatable {
     /// The user denied (or cancelled) the Keychain access prompt, or access is not
     /// currently allowed. Retrying re-triggers the system prompt.
     case accessDenied(OSStatus)
+    /// The item is there but isn't what Tessera stores. Never to be taken for "nothing
+    /// stored": the next write would replace it.
+    case unreadable
+}
+
+/// Where secrets are kept: the Keychain, or memory in tests and throwaway dev runs.
+public protocol SecretStorage: Sendable {
+    func set(_ secret: String, account: String) throws
+    func get(account: String) throws -> String?
+    func delete(account: String) throws
+    func allAccounts() throws -> [String]
+}
+
+/// Forgets everything when the process ends.
+public final class InMemorySecretStorage: SecretStorage, @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String: String] = [:]
+
+    public init() {}
+
+    public func set(_ secret: String, account: String) { lock.withLock { items[account] = secret } }
+    public func get(account: String) -> String? { lock.withLock { items[account] } }
+    public func delete(account: String) { lock.withLock { items[account] = nil } }
+    public func allAccounts() -> [String] { lock.withLock { Array(items.keys) } }
 }
 
 /// Thin wrapper over the macOS Keychain for generic-password secrets. Stores only
 /// secrets (DB passwords, SSH passphrases); everything else lives in the profile
 /// JSON. Keyed by `service` (bundle ID) + `account`.
-public struct KeychainStore: Sendable {
+public struct KeychainStore: SecretStorage {
     public let service: String
 
     public init(service: String = StorageIdentity.current) {
@@ -50,8 +74,9 @@ public struct KeychainStore: Sendable {
             throw KeychainError.accessDenied(status)
         }
         guard status == errSecSuccess else { throw KeychainError.unexpectedStatus(status) }
-        guard let data = item as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        guard let data = item as? Data, let secret = String(data: data, encoding: .utf8)
+        else { throw KeychainError.unreadable }
+        return secret
     }
 
     /// Removes the secret for `account` (no-op if absent).

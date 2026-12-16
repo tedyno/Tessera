@@ -27,11 +27,31 @@ final class MCPConnectionPolicyTests: XCTestCase {
     func testEditKeepsAccessFlagsExactlyAsTheUserLeftThem() throws {
         let original = profile(mcpRead: true, mcpWrite: false, noApproval: false)
         let edited = try MCPConnectionPolicy.apply(
-            MCPConnectionChanges(name: "Renamed", host: "elsewhere"), to: original)
+            MCPConnectionChanges(name: "Renamed", color: "red"), to: original)
         XCTAssertEqual(edited.mcpRead, original.mcpRead)
         XCTAssertEqual(edited.mcpWrite, original.mcpWrite)
         XCTAssertEqual(edited.mcpWriteWithoutApproval, original.mcpWriteWithoutApproval)
         XCTAssertFalse(edited.allowsMCPWrite)
+    }
+
+    /// Access was granted for one server; a client pointing the connection elsewhere must
+    /// not bring it along — the new server may need no password at all.
+    func testRetargetingDropsMCPAccess() throws {
+        let edited = try MCPConnectionPolicy.apply(MCPConnectionChanges(host: "elsewhere"), to: profile())
+        XCTAssertEqual(MCPConnectionPolicy.accessLabel(edited), "none")
+        XCTAssertNil(edited.mcpWrite)
+        let file = ConnectionProfile(name: "F", kind: .sqlite, host: "", database: "/tmp/a.db", username: "", mcpRead: true)
+        XCTAssertFalse(try MCPConnectionPolicy.apply(MCPConnectionChanges(database: "/tmp/b.db"), to: file).allowsMCPRead)
+        XCTAssertThrowsError(try MCPConnectionPolicy.apply(MCPConnectionChanges(database: "b.db"), to: file))
+    }
+
+    func testAClientCannotLiftReadOnly() throws {
+        var original = profile()
+        original.readOnly = true
+        XCTAssertFalse(original.allowsMCPWrite)
+        XCTAssertThrowsError(try MCPConnectionPolicy.apply(MCPConnectionChanges(readOnly: false), to: original))
+        XCTAssertNoThrow(try MCPConnectionPolicy.apply(MCPConnectionChanges(readOnly: true), to: original))
+        XCTAssertNoThrow(try MCPConnectionPolicy.apply(MCPConnectionChanges(readOnly: false), to: profile()))
     }
 
     func testDuplicateDropsMCPAccessEvenWhenTheOriginalHadItAll() {
@@ -75,6 +95,7 @@ final class MCPConnectionPolicyTests: XCTestCase {
             let edited = try MCPConnectionPolicy.apply(changes, to: original)
             XCTAssertTrue(MCPConnectionPolicy.retargets(from: original, to: edited),
                           "expected \(changes) to count as retargeting")
+            XCTAssertFalse(original.opensLike(edited))
         }
     }
 
@@ -83,8 +104,21 @@ final class MCPConnectionPolicyTests: XCTestCase {
         let edited = try MCPConnectionPolicy.apply(
             MCPConnectionChanges(name: "Nicer name", readOnly: true, color: "blue"), to: original)
         XCTAssertFalse(MCPConnectionPolicy.retargets(from: original, to: edited))
+        XCTAssertTrue(original.opensLike(edited))
         XCTAssertEqual(edited.name, "Nicer name")
         XCTAssertTrue(edited.isReadOnly)
+    }
+
+    func testWeakerTLSCountsAsRetargeting() throws {
+        var original = profile()
+        original.tlsMode = .verifyFull
+        for mode in ["verify-ca", "require", "prefer", "disable"] {
+            let edited = try MCPConnectionPolicy.apply(MCPConnectionChanges(tls: mode), to: original)
+            XCTAssertTrue(MCPConnectionPolicy.retargets(from: original, to: edited), mode)
+        }
+        original.tlsMode = .prefer
+        let stricter = try MCPConnectionPolicy.apply(MCPConnectionChanges(tls: "verify-full"), to: original)
+        XCTAssertFalse(MCPConnectionPolicy.retargets(from: original, to: stricter))
     }
 
     func testChangingSSHCountsAsRetargeting() {
@@ -104,6 +138,13 @@ final class MCPConnectionPolicyTests: XCTestCase {
             MCPConnectionSpec(name: "  ", engine: "postgres", host: "h", database: "d", user: "u")))
         XCTAssertThrowsError(try MCPConnectionPolicy.makeProfile(
             MCPConnectionSpec(name: "X", engine: "postgres", host: " ", database: "d", user: "u")))
+    }
+
+    func testRejectsUnknownTLSModeAndPort() {
+        XCTAssertThrowsError(try MCPConnectionPolicy.makeProfile(
+            MCPConnectionSpec(name: "X", engine: "postgres", host: "h", database: "d", user: "u", tls: "verify_full")))
+        XCTAssertThrowsError(try MCPConnectionPolicy.apply(MCPConnectionChanges(tls: "on"), to: profile()))
+        XCTAssertThrowsError(try MCPConnectionPolicy.apply(MCPConnectionChanges(port: 70000), to: profile()))
     }
 
     func testEngineAndDefaultsAreApplied() throws {

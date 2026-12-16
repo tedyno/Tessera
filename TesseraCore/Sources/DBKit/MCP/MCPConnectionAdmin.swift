@@ -138,8 +138,10 @@ public struct MCPOrganizerNode: Codable, Sendable, Equatable {
 
 /// Rules that keep connection management safe to run without asking the user.
 ///
-/// Two things must hold no matter what a client sends:
-/// * a client can never grant itself MCP access — those flags are the user's alone;
+/// Three things must hold no matter what a client sends:
+/// * a client can never grant itself MCP access — those flags are the user's alone, and
+///   they were granted for one server, so they don't survive a change of target;
+/// * a client can never lift the read-only mark, which caps what it may do;
 /// * a stored password must never follow a connection to a different server, so a
 ///   change of target invalidates the secrets rather than reusing them.
 public enum MCPConnectionPolicy {
@@ -152,20 +154,8 @@ public enum MCPConnectionPolicy {
             throw MCPToolError("Unknown engine “\(spec.engine)”. Use postgres, mysql, mariadb, sqlite or redis.")
         }
         let host = spec.host.trimmingCharacters(in: .whitespacesAndNewlines)
-        var database = spec.database
-        guard !database.isEmpty else {
-            throw MCPToolError(kind.isFileBased ? "A SQLite connection needs a file path in “database”."
-                                                : "A connection needs a database.")
-        }
-        if kind.isFileBased {
-            // The driver opens the path verbatim, so resolve ~ here and refuse a
-            // relative path — SQLITE_OPEN_CREATE would silently plant the file
-            // wherever the app's working directory happens to be.
-            database = (database as NSString).expandingTildeInPath
-            guard database.hasPrefix("/") else {
-                throw MCPToolError("The SQLite file path must be absolute (or start with ~).")
-            }
-        } else {
+        let database = try validDatabase(spec.database, kind: kind)
+        if !kind.isFileBased {
             guard !host.isEmpty else { throw MCPToolError("A connection needs a host.") }
             // Redis authenticates with a password alone (or an optional ACL user).
             guard !spec.user.isEmpty || kind.isKeyValue
@@ -173,8 +163,8 @@ public enum MCPConnectionPolicy {
         }
 
         return ConnectionProfile(
-            name: name, kind: kind, host: host, port: spec.port, database: database,
-            username: spec.user, tlsMode: tlsMode(spec.tls),
+            name: name, kind: kind, host: host, port: try spec.port.map(validPort), database: database,
+            username: spec.user, tlsMode: try tlsMode(spec.tls),
             // A file on disk has no tunnel to ride — silently attaching one would
             // make open() try SSH to an empty host instead of opening the file.
             ssh: kind.isFileBased ? nil : spec.sshConfig,
@@ -190,10 +180,7 @@ public enum MCPConnectionPolicy {
     public static func duplicateProfile(_ original: ConnectionProfile, name: String?) -> ConnectionProfile {
         var copy = original
         copy.id = UUID()
-        copy.mcpRead = nil
-        copy.mcpWrite = nil
-        copy.mcpWriteWithoutApproval = nil
-        copy.mcpAccess = nil
+        dropMCPAccess(&copy)
         if let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
             copy.name = trimmed
         }
@@ -215,40 +202,87 @@ public enum MCPConnectionPolicy {
             guard !trimmed.isEmpty else { throw MCPToolError("A connection needs a host.") }
             result.host = trimmed
         }
-        if let port = changes.port { result.port = port }
+        if let port = changes.port { result.port = try validPort(port) }
         if let database = changes.database {
-            guard !database.isEmpty else { throw MCPToolError("A connection needs a database.") }
-            result.database = database
+            result.database = try validDatabase(database, kind: profile.kind)
         }
         if let user = changes.user {
-            guard !user.isEmpty else { throw MCPToolError("A connection needs a user.") }
+            guard !user.isEmpty || profile.kind.isKeyValue
+            else { throw MCPToolError("A connection needs a user.") }
             result.username = user
         }
-        if let tls = changes.tls { result.tlsMode = tlsMode(tls) }
-        if let readOnly = changes.readOnly { result.readOnly = readOnly ? true : nil }
+        if let tls = changes.tls { result.tlsMode = try tlsMode(tls) }
+        if let readOnly = changes.readOnly {
+            guard readOnly || !profile.isReadOnly else {
+                throw MCPToolError("“\(profile.name)” is marked read-only. Only the user can lift that, in Tessera.")
+            }
+            if readOnly { result.readOnly = true }
+        }
         if let color = changes.color { result.color = color.isEmpty ? nil : color }
 
-        // Belt and braces: whatever came in, the access flags stay as the user left them.
-        result.mcpRead = profile.mcpRead
-        result.mcpWrite = profile.mcpWrite
-        result.mcpWriteWithoutApproval = profile.mcpWriteWithoutApproval
-        result.mcpAccess = profile.mcpAccess
+        // The user allowed access to this server, not to whatever the client names next.
+        if retargets(from: profile, to: result) { dropMCPAccess(&result) }
         return result
     }
 
-    /// True when the edit points the connection at a different server or account, in
-    /// which case the stored secrets must be dropped instead of being sent there.
+    private static func dropMCPAccess(_ profile: inout ConnectionProfile) {
+        profile.mcpRead = nil
+        profile.mcpWrite = nil
+        profile.mcpWriteWithoutApproval = nil
+        profile.mcpAccess = nil
+    }
+
+    /// True when the edit points the connection at a different server or account, or
+    /// checks less carefully which server answers — in which case the stored secrets must
+    /// be dropped instead of being sent there.
     public static func retargets(from before: ConnectionProfile, to after: ConnectionProfile) -> Bool {
         before.host != after.host
             || before.port != after.port
             || before.database != after.database
             || before.username != after.username
             || before.ssh != after.ssh
+            || assurance(after.tlsMode) < assurance(before.tlsMode)
     }
 
-    private static func tlsMode(_ raw: String?) -> TLSMode {
+    /// How much a TLS mode guarantees about who is on the other end.
+    private static func assurance(_ mode: TLSMode) -> Int {
+        switch mode {
+        case .disable, .prefer: 0
+        case .require: 1
+        case .verifyCA: 2
+        case .verifyFull: 3
+        }
+    }
+
+    private static func validPort(_ port: Int) throws -> Int {
+        guard (1...65535).contains(port) else { throw MCPToolError("“\(port)” is not a valid port.") }
+        return port
+    }
+
+    private static func validDatabase(_ database: String, kind: DatabaseKind) throws -> String {
+        guard !database.isEmpty else {
+            throw MCPToolError(kind.isFileBased ? "A SQLite connection needs a file path in “database”."
+                                                : "A connection needs a database.")
+        }
+        guard kind.isFileBased else { return database }
+        // The driver opens the path verbatim, so resolve ~ here and refuse a relative
+        // path — SQLITE_OPEN_CREATE would silently plant the file wherever the app's
+        // working directory happens to be.
+        let path = (database as NSString).expandingTildeInPath
+        guard path.hasPrefix("/") else {
+            throw MCPToolError("The SQLite file path must be absolute (or start with ~).")
+        }
+        return path
+    }
+
+    /// An unknown mode is refused: taking it for `prefer` would drop the protection asked for.
+    private static func tlsMode(_ raw: String?) throws -> TLSMode {
         guard let raw else { return .prefer }
-        return TLSMode(rawValue: raw.lowercased()) ?? .prefer
+        guard let mode = TLSMode(rawValue: raw.lowercased()) else {
+            let modes = TLSMode.allCases.map(\.rawValue).joined(separator: ", ")
+            throw MCPToolError("Unknown TLS mode “\(raw)”. Use one of: \(modes).")
+        }
+        return mode
     }
 
     /// How a profile's MCP access reads in the organizer listing.
