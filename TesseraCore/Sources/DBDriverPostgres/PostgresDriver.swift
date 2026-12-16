@@ -323,7 +323,7 @@ public actor PostgresDriver: DatabaseDriver {
         // Planner estimates, kept current by autovacuum — free to read, and the
         // sidebar only wants an order of magnitude anyway. -1 = never analyzed.
         let countsResult = try? await execute("""
-            SELECT schemaname, relname, reltuples::bigint
+            SELECT schemaname, pg_class.relname, reltuples::bigint
             FROM pg_stat_user_tables
             JOIN pg_class ON pg_class.oid = relid
             """, maxRows: nil)

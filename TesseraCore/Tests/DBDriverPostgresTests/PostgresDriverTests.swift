@@ -60,6 +60,10 @@ final class PostgresDriverTests: XCTestCase {
             CREATE TABLE schema_probe (id bigint PRIMARY KEY, label text NOT NULL, note text)
             """)
         defer { Task { _ = try? await driver.execute("DROP TABLE IF EXISTS schema_probe") } }
+        _ = try await driver.execute("""
+            INSERT INTO schema_probe SELECT g, 'row' FROM generate_series(1, 3) AS g
+            """)
+        _ = try await driver.execute("ANALYZE schema_probe")
 
         let tree = try await driver.fetchSchema()
         let publicSchema = tree.schemas.first { $0.name == "public" }
@@ -69,6 +73,7 @@ final class PostgresDriverTests: XCTestCase {
         XCTAssertEqual(probe?.columns.map(\.name), ["id", "label", "note"])
         XCTAssertEqual(probe?.columns.first { $0.name == "id" }?.isPrimaryKey, true)
         XCTAssertEqual(probe?.columns.first { $0.name == "label" }?.isNullable, false)
+        XCTAssertEqual(probe?.approximateRowCount, 3)
     }
 
     func testForeignKeysAndIndexes() async throws {
