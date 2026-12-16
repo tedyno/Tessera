@@ -2,12 +2,6 @@ import SwiftUI
 import AppKit
 import DBKit
 
-/// Which connection to import into.
-struct ImportTarget: Identifiable {
-    let id = UUID()
-    let profileID: UUID
-}
-
 /// Sheet that restores a dump with psql / pg_restore / mysql.
 struct ImportView: View {
     let context: ExportContext          // same connection details as export

@@ -3,10 +3,10 @@ import Foundation
 /// One open tab, reduced to what recreates it on the next launch — no results,
 /// no live connections, just the shape. Queries don't re-run on restore; a
 /// restored tab loads its data on the first explicit Run/Refresh.
-struct SavedTab: Codable {
+struct SavedTab: Codable, Equatable {
     enum Kind: String, Codable { case console, data, diagram, redisKeys }
 
-    struct SavedSortKey: Codable { var column: String; var ascending: Bool }
+    struct SavedSortKey: Codable, Equatable { var column: String; var ascending: Bool }
 
     var kind: Kind
     var profileID: UUID?
@@ -26,7 +26,7 @@ struct SavedTab: Codable {
 /// The tiling layout, serialised: a leaf lists tab indices into the document's
 /// `tabs` (with its active one), a split records its axis, the first child's
 /// fraction, and its children. Optional so older documents (no layout) still load.
-struct SavedPane: Codable {
+struct SavedPane: Codable, Equatable {
     // Leaf.
     var tabs: [Int]?
     var active: Int?
@@ -36,7 +36,7 @@ struct SavedPane: Codable {
     var children: [SavedPane]?
 }
 
-struct SavedTabsDocument: Codable {
+struct SavedTabsDocument: Codable, Equatable {
     var tabs: [SavedTab] = []
     var activeIndex: Int?
     var layout: SavedPane?

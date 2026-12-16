@@ -3,6 +3,7 @@ import Sparkle
 
 @main
 struct TesseraApp: App {
+    @NSApplicationDelegateAdaptor(QuitGuard.self) private var quitGuard
     @State private var app = AppModel()
     /// The user's light/dark override; `nil` follows the system. Applied app-wide
     /// via `NSApp.appearance` (see `AppTheme.applyToApp`), so every window and its
@@ -23,6 +24,7 @@ struct TesseraApp: App {
         WindowGroup {
             ContentView(app: app)
                 .onAppear {
+                    quitGuard.confirmsQuitting = { [app] in app.console.confirmsQuitting() }
                     applyAppearance()
                     ThemeIcon.startObservingSystemAppearance()
                 }
@@ -57,6 +59,16 @@ struct TesseraApp: App {
                 // the app still drawing flat symbols.
                 .symbolColorRenderingMode(.gradient)
         }
+    }
+}
+
+/// Lets the app ask before quitting loses something.
+@MainActor
+final class QuitGuard: NSObject, NSApplicationDelegate {
+    var confirmsQuitting: () -> Bool = { true }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        confirmsQuitting() ? .terminateNow : .terminateCancel
     }
 }
 

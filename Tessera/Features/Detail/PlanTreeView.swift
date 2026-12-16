@@ -324,7 +324,7 @@ private struct DiagnosisCard: View {
             // Repetition, not per-call cost, is often what makes a loop's inner
             // side expensive — spell it out when it ran many times.
             if let loops = insight.loops, loops >= 10 {
-                base = base + Text(" ") + Text("It ran \(planRows(loops)) times.")
+                base = Text("\(base) \(Text("It ran \(planRows(loops)) times."))")
             }
             return base
         case .wastefulFilter(let read, let kept):

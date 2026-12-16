@@ -106,6 +106,11 @@ final class QueryTab: Identifiable {
     /// Total row count for the current filter (`SELECT count(*)`), if known.
     var totalRows: Int?
     var result: QueryResult?
+    /// The statement `result` came from, as the user ran it. Saving, sorting and
+    /// exporting repeat this one, whatever the editor says by then.
+    var resultSQL: String?
+    /// Which database `result` came from (`ConnectionSession.origin`).
+    var resultOrigin: String?
     /// Bumped whenever a fresh result replaces the old one (new query, sort, filter,
     /// page). Lets the grid reset cell selection only on genuinely new data, not on
     /// the re-renders that follow an in-place cell edit.
@@ -116,6 +121,8 @@ final class QueryTab: Identifiable {
     /// infinite-scroll auto-fetch. Set from the last fetch's truncation.
     var hasMoreRows = false
     var errorMessage: String?
+    /// Something the user should know about a run that otherwise went through.
+    var notice: String?
     /// Summary after running a multi-statement script (e.g. "Executed 12 statements").
     var scriptSummary: String?
 
@@ -140,10 +147,10 @@ final class QueryTab: Identifiable {
         batchSelection = nil
     }
 
-    /// The running export of this tab's result, so the background-task list's Stop
-    /// can reach it. The exporter discards its partial file when cancelled, leaving
-    /// the destination as it was.
-    @ObservationIgnored var exportTask: Task<Void, Never>?
+    /// The running `SELECT count(*)`; a newer one replaces it.
+    @ObservationIgnored var countTask: Task<Int?, Never>?
+    /// A console statement changed the schema and the tree doesn't show it yet.
+    @ObservationIgnored var hasChangedSchema = false
 
     /// Set when the result maps to a single table with a primary key; enables
     /// editing. `edits` holds pending, unsaved cell changes: row → column → value,
@@ -346,6 +353,45 @@ final class QueryTab: Identifiable {
 
     /// The in-flight run, so a Stop button can cancel it.
     @ObservationIgnored var task: Task<Void, Never>?
+    /// What the tab is waiting for from its database, by whoever started it.
+    @ObservationIgnored private var calls: [UUID: @Sendable () -> Void] = [:]
+
+    /// Where this console stands with its transaction.
+    var transaction: TransactionState { session?.transactions[id] ?? .none }
+
+    /// Runs database work so that `stop` reaches it, wherever it was started from.
+    func perform<T: Sendable>(_ work: @escaping @Sendable () async throws -> T) async throws -> T {
+        let call = Task { try await work() }
+        let id = UUID()
+        calls[id] = { call.cancel() }
+        defer { calls[id] = nil }
+        return try await withTaskCancellationHandler { try await call.value } onCancel: { call.cancel() }
+    }
+
+    /// Stops everything the tab runs. Cancelling ends the statement on the server too.
+    func stop() {
+        task?.cancel()
+        for cancel in calls.values { cancel() }
+    }
+
+    /// Takes over a new result: whatever was pending belonged to the rows it replaces.
+    func replaceResult(_ result: QueryResult?, sql: String?, editSource: EditSource?,
+                       keepingSearch: Bool = false) {
+        self.result = result
+        resultSQL = sql
+        resultOrigin = session?.origin
+        self.editSource = editSource
+        resultVersion &+= 1
+        hasMoreRows = false
+        showRawPlan = false
+        scriptSummary = nil
+        edits = [:]
+        pendingDeletes = []
+        pendingInserts = []
+        clearEditHistory()
+        // A stale ⌘F filter would silently block editing the new rows.
+        if !keepingSearch { clearSearch() }
+    }
 
     /// Everything memory-heavy a tab holds: the fetched rows and the buffers
     /// derived from them. Freeing a grid's worth of cells costs hundreds of
@@ -388,6 +434,8 @@ final class QueryTab: Identifiable {
         copy.cursorPosition = cursorPosition
         copy.selectionLength = selectionLength
         copy.result = result
+        copy.resultSQL = resultSQL
+        copy.resultOrigin = resultOrigin
         copy.resultVersion = resultVersion
         copy.elapsedMS = elapsedMS
         copy.editSource = editSource

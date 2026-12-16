@@ -62,7 +62,7 @@ extension MCPBridge {
         audit("create_connection", profile.name,
               "\(profile.kind.rawValue) \(profile.username)@\(profile.host):\(profile.port)/\(profile.database)\(tunnel)")
         return summary(profile, note: spec.password == nil
-                       ? String(localized: "No password stored — Tessera will ask on first connect.")
+                       ? String(localized: "No password stored — the user can add one in Tessera under Edit Connection.")
                        : nil)
     }
 
@@ -73,15 +73,19 @@ extension MCPBridge {
         // Pointing a connection at a new server must not take the old password with
         // it — that would let an edit alone hand the credentials to another host.
         let retargeted = MCPConnectionPolicy.retargets(from: profile, to: updated)
-        let secrets = retargeted ? Secrets() : app.connections.secrets(for: profile)
-        app.connections.updateConnection(updated, secrets: secrets)
+        if retargeted {
+            do { try await app.connections.forgetSecrets(of: profile) } catch {
+                throw MCPToolError("The stored password could not be discarded, so nothing was changed. \(ConnectionsModel.keychainMessage(for: error))")
+            }
+        }
+        app.connections.updateConnection(updated, secrets: nil)
         audit("update_connection", updated.name,
               retargeted
-              ? "retargeted to \(updated.username)@\(updated.host):\(updated.port)/\(updated.database) — stored password discarded"
+              ? "retargeted to \(updated.username)@\(updated.host):\(updated.port)/\(updated.database) — stored password and MCP access dropped"
               : "edited")
 
         return summary(updated, note: retargeted
-                       ? String(localized: "The target changed, so the stored password was discarded; Tessera will ask for it on the next connect.")
+                       ? String(localized: "The target changed, so the stored password and MCP access were dropped; the user can set both again in Tessera.")
                        : nil)
     }
 
@@ -91,7 +95,10 @@ extension MCPBridge {
         // The copy points at the same server as the original, so its stored secrets
         // come along — copied straight between Keychain accounts, never over the wire.
         // MCP access is off on the copy regardless, so nothing sensitive is granted.
-        let secrets = app.connections.secrets(for: original)
+        let secrets: Secrets
+        do { secrets = try await app.connections.secrets(for: original) } catch {
+            throw MCPToolError(ConnectionsModel.keychainMessage(for: error))
+        }
         // Land it in the same container as the original, matching the ⌘D duplicate.
         let parent = app.connections.firstNodeID(forProfile: original.id)
             .flatMap { app.connections.organizer.location(of: $0)?.parent }

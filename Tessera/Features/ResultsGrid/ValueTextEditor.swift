@@ -58,6 +58,7 @@ struct ValueTextEditor: NSViewRepresentable {
         textView.isEditable = isEditable
         if textView.string != text {
             textView.string = text
+            context.coordinator.undo.removeAllActions()
             context.coordinator.highlight()
         }
     }
@@ -67,10 +68,14 @@ struct ValueTextEditor: NSViewRepresentable {
     static let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
     static let keyFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
 
+    @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         fileprivate var text: Binding<String>
         weak var textView: NSTextView?
         private var pendingHighlight: DispatchWorkItem?
+        /// Its own, so ⌘Z never applies an edit of the previous value to this one.
+        let undo = UndoManager()
+        func undoManager(for view: NSTextView) -> UndoManager? { undo }
 
         init(text: Binding<String>) {
             self.text = text

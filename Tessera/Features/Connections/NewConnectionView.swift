@@ -479,7 +479,7 @@ struct NewConnectionView: View {
 
     private func chooseKeyFile() {
         let panel = NSOpenPanel()
-        panel.title = "Choose Private Key"
+        panel.title = String(localized: "Choose Private Key")
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false

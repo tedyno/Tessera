@@ -24,12 +24,16 @@ struct DetailResultsArea: View {
             // row-returning result shows its grid below, keeping any prior grid on error.
             VStack(spacing: 0) {
                 if let message = tab.errorMessage {
-                    feedbackBanner(message, isError: true)
+                    feedbackBanner(message, .error)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    Divider()
+                } else if let notice = tab.notice {
+                    feedbackBanner(notice, .notice)
                         .transition(.move(edge: .top).combined(with: .opacity))
                     Divider()
                 } else if let result = tab.result, result.columns.isEmpty, !result.returnsRows {
                     // A command with no result set (UPDATE/INSERT/DELETE/DDL).
-                    feedbackBanner(successText(tab, result), isError: false)
+                    feedbackBanner(successText(tab, result), .success)
                         .transition(.move(edge: .top).combined(with: .opacity))
                     Divider()
                 }
@@ -62,6 +66,7 @@ struct DetailResultsArea: View {
                 }
             }
             .animation(.snappy(duration: 0.2), value: tab.errorMessage != nil)
+            .animation(.snappy(duration: 0.2), value: tab.notice != nil)
         } else if tab.isRunning || tab.session?.isConnecting == true {
             // A first run (opening a table, or Run with no prior result) is in
             // flight — show progress rather than the "No results" empty state,
@@ -142,7 +147,7 @@ struct DetailResultsArea: View {
                         .font(.callout.weight(.medium))
                         .foregroundStyle(.white)
                     Button {
-                        Task { await model.cancel(tab) }
+                        model.cancel(tab)
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.white.opacity(0.7))
@@ -231,26 +236,43 @@ struct DetailResultsArea: View {
         return parts.joined(separator: " · ")
     }
 
-    /// Result feedback banner: red for an error, green for a successful command.
-    private func feedbackBanner(_ message: String, isError: Bool) -> some View {
+    private enum Feedback {
+        case error, notice, success
+
+        var color: Color {
+            switch self {
+            case .error: .red
+            case .notice: .orange
+            case .success: .green
+            }
+        }
+    }
+
+    /// Result feedback banner: red for an error, orange for something to know about a
+    /// run that went through, green for a successful command.
+    private func feedbackBanner(_ message: String, _ kind: Feedback) -> some View {
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                .foregroundStyle(isError ? .red : .green)
+            Image(systemName: kind == .success ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(kind.color)
                 .contentTransition(.symbolEffect(.replace))
                 // Keyed on the text, not on `isError`: the banner is already on
                 // screen for a second failure in a row, so without this the only
                 // thing that moves is wording you may not be looking at.
                 .symbolEffect(.bounce, value: message)
-            ScrollView(.horizontal, showsIndicators: false) {
+            // As tall as the message needs, until it would push the results away.
+            ScrollView(.vertical) {
                 Text(message)
-                    .font(isError ? .callout.monospaced() : .callout)
+                    .font(kind == .error ? .callout.monospaced() : .callout)
                     .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Spacer(minLength: 0)
+            .frame(maxHeight: 140)
+            .fixedSize(horizontal: false, vertical: true)
+            .scrollBounceBehavior(.basedOnSize)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background((isError ? Color.red : Color.green).opacity(0.12))
+        .background(kind.color.opacity(0.12))
     }
 }

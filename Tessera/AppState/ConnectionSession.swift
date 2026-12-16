@@ -7,6 +7,11 @@ import DBDriverSQLite
 import DBDriverRedis
 import DBTunnel
 
+/// Why a tab has no connection to work with, in words for the user.
+struct ConnectionUnavailable: Error {
+    let message: String
+}
+
 /// One live database connection: its driver (and SSH tunnel), status, server
 /// version, and introspected schema. Each query tab belongs to a session, so
 /// several connections (e.g. staging and production) can be live at once.
@@ -51,7 +56,7 @@ final class ConnectionSession: Identifiable {
     /// keystroke or per query run.
     var completionEngine: SQLCompletionEngine {
         if cachedEngineGeneration != schemaGeneration || cachedCompletionEngine == nil {
-            cachedCompletionEngine = SQLCompletionEngine(schema: schema, engine: engine)
+            cachedCompletionEngine = SQLCompletionEngine(schema: schema, engine: engine, syntax: syntax)
             cachedEngineGeneration = schemaGeneration
         }
         return cachedCompletionEngine!
@@ -76,13 +81,23 @@ final class ConnectionSession: Identifiable {
     /// disconnect or a database switch can't stamp the previous connection's tree
     /// onto the new one.
     private var connectionEpoch = 0
+    /// Tells one connection of the session from the next.
+    var generation: Int { connectionEpoch }
     /// Last time a query actually ran against this session — the auto-disconnect
     /// idle sweep compares against this, not against when a tab merely sits open.
     private(set) var lastActivityAt = Date()
-    /// True while `close()` is tearing the connection down — `status` itself only
-    /// flips to `.idle` once that's finished, so the sidebar dot needs this to show
-    /// a spinner during the teardown instead of sitting frozen on the old state.
-    private(set) var isDisconnecting = false
+    /// Connections being torn down right now; the sidebar dot shows a spinner meanwhile.
+    private var closing = 0
+    var isDisconnecting: Bool { closing > 0 && status == .idle }
+    @ObservationIgnored private var opening: Task<Void, Never>?
+    @ObservationIgnored private var consoles: [UUID: any DatabaseDriver] = [:]
+    /// How this server reads literals (`sql_mode` and the like), known once connected.
+    private var syntax: SQLSyntax?
+    /// Which database the connection last led to. A result remembers the one it came
+    /// from, so its edits can't be saved into another.
+    private(set) var origin: String?
+    /// Called with every freshly read schema tree.
+    @ObservationIgnored var onSchemaLoaded: ((DatabaseTree) -> Void)?
     /// Diagnostics sink, injected by the console. Errors here are what the status
     /// bar can't show: the raw text plus the settings that produced it.
     @ObservationIgnored var log: ConnectionLog?
@@ -109,17 +124,29 @@ final class ConnectionSession: Identifiable {
     /// connect — kept structured so the UI can offer "trust the new key".
     private(set) var hostKeyMismatch: SSHHostKeyMismatchError?
 
-    /// Opens (or reopens) the connection, building an SSH tunnel first when configured.
+    /// Opens the connection, or waits for an attempt already under way: several tabs
+    /// can ask for the same one at once.
     func open(profile: ConnectionProfile, secrets: Secrets) async {
-        await close()
+        if let opening { return await opening.value }
+        let attempt = Task { await connect(profile: profile, secrets: secrets) }
+        opening = attempt
+        await attempt.value
+        if opening == attempt { opening = nil }
+    }
+
+    /// Waits until a connection attempt under way has ended, either way.
+    func settled() async { await opening?.value }
+
+    private func connect(profile: ConnectionProfile, secrets: Secrets) async {
+        tearDown(reason: "Reconnecting")
         connectionEpoch &+= 1
         let epoch = connectionEpoch
         name = profile.name
         colorName = profile.color
-        serverVersion = nil
         schema = nil
         hostKeyMismatch = nil
         status = .connecting
+        var opened: (tunnel: SSHTunnel?, driver: (any DatabaseDriver)?) = (nil, nil)
         do {
             let endpoint: NetworkEndpoint
             if let ssh = profile.ssh {
@@ -128,6 +155,7 @@ final class ConnectionSession: Identifiable {
                 log?.record(profile.name, .tunnel, "Opening tunnel via \(via)",
                             detail: Self.tunnelDetail(ssh, profile: profile))
                 let tunnel = SSHTunnel()
+                opened.tunnel = tunnel
                 self.tunnel = tunnel   // stored first so a timeout can still tear it down
                 endpoint = try await withTimeout(Self.stageTimeout) {
                     try await tunnel.start(
@@ -139,6 +167,7 @@ final class ConnectionSession: Identifiable {
             } else {
                 endpoint = NetworkEndpoint(host: profile.host, port: profile.port)
             }
+            guard epoch == connectionEpoch else { throw CancellationError() }
             self.endpoint = endpoint
 
             // Reconnect to the chosen database when the user switched away from the
@@ -154,6 +183,7 @@ final class ConnectionSession: Identifiable {
             case .sqlite: SQLiteDriver()
             case .redis: RedisDriver()
             }
+            opened.driver = driver
             self.driver = driver
 
             log?.record(profile.name, .connect,
@@ -164,28 +194,27 @@ final class ConnectionSession: Identifiable {
             try await withTimeout(Self.stageTimeout) {
                 try await driver.connect(profile: effective, secrets: secrets, endpoint: endpoint)
             }
-            // A close (or another open) that landed while we were connecting owns
-            // the session now — this connection is stale before it ever showed
-            // anything, so tear it down rather than write it back.
-            guard epoch == connectionEpoch else {
-                await driver.close()
-                return
-            }
+            guard epoch == connectionEpoch else { throw CancellationError() }
+            syntax = await driver.syntax()
+            origin = [profile.kind.rawValue, profile.ssh?.host ?? "", profile.host, String(profile.port),
+                      effective.database].joined(separator: "|")
             status = .ready
             lastActivityAt = Date()
             serverVersion = try? await driver.serverVersion()
             log?.record(profile.name, .connect,
                         "Connected\(serverVersion.map { " — \($0)" } ?? "")")
-            let tree = try? await driver.fetchSchema()
-            guard epoch == connectionEpoch else { return }
-            schema = tree
-            if schema == nil {
-                log?.record(profile.name, .introspect, "Could not read the schema", isError: true)
-            }
+            await refreshSchema()
             let available = await fetchDatabases()
             guard epoch == connectionEpoch else { return }
             databases = available
         } catch {
+            // A close that landed meanwhile owns the session now, and may have missed
+            // what this attempt opened after it.
+            guard epoch == connectionEpoch else {
+                await opened.driver?.close()
+                await opened.tunnel?.stop()
+                return
+            }
             if let mismatch = error as? SSHHostKeyMismatchError { hostKeyMismatch = mismatch }
             status = .failed(Self.message(for: error))
             // The status bar gets one line; the log gets everything.
@@ -194,42 +223,110 @@ final class ConnectionSession: Identifiable {
         }
     }
 
-    /// Tears the connection down (driver + tunnel) and marks it idle. Logs only when
-    /// there was actually something live — `open()` also calls this to clear any
-    /// prior state before reconnecting, and a fresh first connect has nothing to tear
-    /// down yet.
+    /// Tears the connection down (consoles, driver, tunnel) and marks it idle. Logs
+    /// only when there was actually something live — connecting also calls this to clear
+    /// any prior state, and a fresh first connect has nothing to tear down yet.
     ///
-    /// Guards against a second overlapping call (e.g. "Disconnect All" and the idle
-    /// sweep landing on the same session): everything up to the first `await` runs
-    /// synchronously on the main actor, so a caller that arrives while `isDisconnecting`
-    /// is already true bails out before touching the driver/tunnel a second time.
+    /// The session is idle, and free to be opened again, before the first `await`: what
+    /// takes time is only saying goodbye to connections it no longer owns.
     func close(reason: String = "Disconnected") async {
-        guard !isDisconnecting, driver != nil || tunnel != nil else { return }
-        isDisconnecting = true
-        await driver?.close()
-        await tunnel?.stop()
+        opening = nil
+        await tearDown(reason: reason)?.value
+    }
+
+    @discardableResult
+    private func tearDown(reason: String) -> Task<Void, Never>? {
+        guard driver != nil || tunnel != nil else { return nil }
+        let doomed = (consoles: Array(consoles.values), driver: driver, tunnel: tunnel)
+        consoles = [:]
+        transactions = [:]
         driver = nil
         tunnel = nil
         serverVersion = nil
+        syntax = nil
         schema = nil
         endpoint = nil
         database = nil
         databases = []
         status = .idle
-        isDisconnecting = false
         connectionEpoch &+= 1
+        closing += 1
         log?.record(name, .disconnect, reason)
+        return Task {
+            for console in doomed.consoles { await console.close() }
+            await doomed.driver?.close()
+            await doomed.tunnel?.stop()
+            closing -= 1
+        }
     }
 
-    /// Re-introspects the schema of a live connection.
+    // MARK: Consoles
+
+    /// The connection a console tab has to itself, opened on its first run. Its
+    /// transaction, temporary tables and `SET`s are then its own and nobody else's.
+    func consoleDriver(for tabID: UUID) async throws -> any DatabaseDriver {
+        if let console = consoles[tabID] { return console }
+        guard let driver else { throw DatabaseError.notConnected }
+        let epoch = connectionEpoch
+        let console = try await withTimeout(Self.stageTimeout) {
+            let console = try await driver.dedicatedSession(readOnly: false)
+            // Too late: nobody is waiting for it any more, so nobody would close it.
+            guard !Task.isCancelled else {
+                await console.close()
+                throw CancellationError()
+            }
+            return console
+        }
+        guard epoch == connectionEpoch, consoles[tabID] == nil else {
+            await console.close()
+            guard let existing = consoles[tabID] else { throw DatabaseError.notConnected }
+            return existing
+        }
+        consoles[tabID] = console
+        return console
+    }
+
+    /// Where a console tab stands with its transaction, as of its last statement.
+    private(set) var transactions: [UUID: TransactionState] = [:]
+
+    func refreshTransaction(for tabID: UUID) async {
+        guard let console = consoles[tabID] else { return }
+        let state = await console.transactionState()
+        guard consoles[tabID] != nil else { return }
+        transactions[tabID] = state == .none ? nil : state
+    }
+
+    /// Whether disconnecting would lose somebody's transaction, temporary tables or
+    /// `SET`s.
+    func holdsState() async -> Bool {
+        for console in consoles.values where await console.holdsState() { return true }
+        return false
+    }
+
+    /// Closes a tab's connection; the server rolls back what wasn't committed.
+    func closeConsole(for tabID: UUID) {
+        guard let console = consoles.removeValue(forKey: tabID) else { return }
+        transactions[tabID] = nil
+        Task { await console.close() }
+    }
+
+    /// Re-introspects the schema of a live connection. A failed read keeps the tree
+    /// there was: a stale one still beats none.
     func refreshSchema() async {
         guard let driver else { return }
         let epoch = connectionEpoch
-        let tree = try? await driver.fetchSchema()
-        // Disconnected or switched database mid-fetch: dropping the result keeps the
-        // old database's tree from reappearing under the new connection.
-        guard epoch == connectionEpoch else { return }
-        schema = tree
+        do {
+            let tree = try await driver.fetchSchema()
+            // Disconnected or switched database mid-fetch: dropping the result keeps the
+            // old database's tree from reappearing under the new connection.
+            guard epoch == connectionEpoch else { return }
+            schema = tree
+            onSchemaLoaded?(tree)
+        } catch {
+            guard epoch == connectionEpoch else { return }
+            log?.record(name, .introspect, "Could not read the schema", isError: true,
+                        detail: Self.message(for: error))
+        }
     }
 
     /// Lists the databases on the server (excluding templates/system schemas).
@@ -284,9 +381,13 @@ final class ConnectionSession: Identifiable {
         return lines.joined(separator: "\n")
     }
 
+    /// The engine's dialect as this server speaks it.
+    var dialect: any SQLDialect { engine.dialect(syntax: syntax) }
+    var pipeline: any ConsolePipeline { engine.consolePipeline(syntax: syntax) }
+
     /// Quotes an identifier for this engine so mixed-case / reserved names work.
     func quote(_ identifier: String) -> String {
-        engine.dialect.quote(identifier)
+        dialect.quote(identifier)
     }
 
     static func message(for error: Error) -> String {
@@ -296,13 +397,20 @@ final class ConnectionSession: Identifiable {
         if let mismatch = error as? SSHHostKeyMismatchError {
             return String(localized: "SSH host key for \(mismatch.host) changed — possible man-in-the-middle attack. Expected \(mismatch.expectedFingerprint), got \(mismatch.presentedFingerprint).")
         }
+        if let unavailable = error as? ConnectionUnavailable { return unavailable.message }
+        if error is CancellationError { return String(localized: "Cancelled") }
         guard let dbError = error as? DatabaseError else { return String(describing: error) }
         switch dbError {
-        case .notConnected: return "Not connected"
-        case .connectionFailed(let m): return "Connection failed: \(m)"
+        case .notConnected: return String(localized: "Not connected")
+        case .connectionFailed(let m): return String(localized: "Connection failed: \(m)")
         case .queryFailed(let m): return m
-        case .cancelled: return "Cancelled"
-        case .unsupported(let m): return "Unsupported: \(m)"
+        case .cancelled: return String(localized: "Cancelled")
+        case .unsupported(let m): return String(localized: "Unsupported: \(m)")
+        case .sessionLost:
+            return String(localized: "The connection was lost, and with it this console’s open transaction or settings (temporary tables, SET). Uncommitted changes were rolled back. Run again to continue on a new connection.")
+        case .tooManyRows(let expected, let actual, let statement):
+            return String(localized: "Nothing was saved. A change would have touched \(actual) rows instead of \(expected), because the table has rows that can’t be told apart.")
+                + "\n\n" + statement
         }
     }
 }

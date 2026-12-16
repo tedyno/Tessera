@@ -15,7 +15,7 @@ struct BatchRunConfirmSheet: View {
     /// ticking the box and then cancelling changes nothing.
     @State private var askAgain = true
 
-    private var isDestructive: Bool { !pending.warnings.isEmpty }
+    private var isDestructive: Bool { !pending.warnings.isEmpty || pending.writesToReadOnly }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -26,6 +26,10 @@ struct BatchRunConfirmSheet: View {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(pending.warnings) { warning in
                         Label(warning.risk.explanation, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
+                    if pending.writesToReadOnly {
+                        Label("You marked this connection read-only.", systemImage: "lock.fill")
                             .foregroundStyle(.orange)
                     }
                 }

@@ -15,7 +15,7 @@ import DBKit
 final class TabDragState {
     /// The coordinate space every frame here is measured in — the detail area,
     /// so panes can be compared against each other.
-    static let space = "tessera.detailArea"
+    nonisolated static let space = "tessera.detailArea"
     /// The strip's chip-to-chip spacing. Part of the gap maths, so it lives with
     /// it rather than only in the `HStack` that applies it.
     static let chipSpacing: CGFloat = 3

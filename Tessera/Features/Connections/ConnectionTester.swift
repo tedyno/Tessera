@@ -8,7 +8,8 @@ import DBDriverRedis
 
 /// Runs a connection test in the two stages it actually happens in — SSH tunnel
 /// first, then the database through it — so a failure points at the stage that
-/// broke instead of one opaque error. Each stage has a timeout and retries.
+/// broke instead of one opaque error. Each stage has a timeout, and one that ran into
+/// it is tried again; a refusal (a wrong password, say) is an answer and is not.
 @MainActor
 @Observable
 final class ConnectionTester {
@@ -56,7 +57,6 @@ final class ConnectionTester {
 
     func cancel() {
         task?.cancel()
-        task = nil
         isRunning = false
     }
 
@@ -64,11 +64,19 @@ final class ConnectionTester {
         cancel()
         states = [.tunnel: .pending, .database: .pending]
         isRunning = true
-        task = Task { await run(profile: profile, secrets: secrets) }
+        let previous = task
+        task = Task {
+            // Let a cancelled test unwind first, or it would report into this one.
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            states = [.tunnel: .pending, .database: .pending]
+            isRunning = true
+            await run(profile: profile, secrets: secrets)
+        }
     }
 
     private func run(profile: ConnectionProfile, secrets: Secrets) async {
-        defer { isRunning = false }
+        defer { if !Task.isCancelled { isRunning = false } }
         var tunnel: SSHTunnel?
         defer { let t = tunnel; Task { await t?.stop() } }
 
@@ -101,9 +109,13 @@ final class ConnectionTester {
         // file is the answer, not an error — a typo'd path would otherwise "pass"
         // by silently making a fresh empty database.
         if profile.kind.isFileBased {
-            states[.database] = FileManager.default.fileExists(atPath: profile.database)
-                ? .ok(String(localized: "File exists — it will open on connect."))
-                : .ok(String(localized: "File doesn't exist yet — it will be created on first connect."))
+            if !FileManager.default.fileExists(atPath: profile.database) {
+                states[.database] = .ok(String(localized: "File doesn't exist yet — it will be created on first connect."))
+            } else if SQLiteDriver.isDatabase(atPath: profile.database) {
+                states[.database] = .ok(String(localized: "File exists — it will open on connect."))
+            } else {
+                states[.database] = .failed(String(localized: "The file can’t be read or is not a SQLite database."))
+            }
             return
         }
         let via = profile.ssh == nil
@@ -144,7 +156,7 @@ final class ConnectionTester {
                 return try await withTimeout(Self.stageTimeout, work)
             } catch {
                 lastError = error
-                if error is CancellationError { throw error }
+                guard error is OperationTimeout else { throw error }
                 if attempt < Self.attempts { try? await Task.sleep(for: Self.retryDelay) }
             }
         }
@@ -170,13 +182,7 @@ final class ConnectionTester {
                 : String(localized: "Timed out connecting to the database. The tunnel is up, so check the database host, port, and that it is listening.")
         }
         if error is CancellationError { return String(localized: "Cancelled.") }
-        if let dbError = error as? DatabaseError {
-            switch dbError {
-            case .connectionFailed(let m), .queryFailed(let m), .unsupported(let m): return m
-            case .notConnected: return String(localized: "Not connected.")
-            case .cancelled: return String(localized: "Cancelled.")
-            }
-        }
-        return String(describing: error)
+        if case DatabaseError.connectionFailed(let message) = error { return message }
+        return ConnectionSession.message(for: error)
     }
 }

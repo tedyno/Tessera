@@ -41,6 +41,7 @@ final class AppModel {
             await self.openSession(session, profile: profile)
         }
         console.jobs = backgroundJobs
+        console.onSchemaLoaded = { [weak self] tree, profileID in self?.cacheSchema(tree, for: profileID) }
         schemaCache = schemaCacheStore.load()
         // Disconnected connections still browse (and diagram) their last
         // introspected schema straight from the persisted cache.
@@ -74,6 +75,13 @@ final class AppModel {
             session.location = self.connections.path(forProfile: profile.id)
         }
 
+        // A live session would go on talking to the old server under the new one's name.
+        connections.onTargetChanged = { [weak self] profile in
+            guard let self, let session = self.console.session(for: profile.id) else { return }
+            session.preferredDatabase = nil
+            Task { await session.close(reason: "Connection settings changed") }
+        }
+
         // Deleting a connection must take its live session and tabs with it.
         connections.onProfilesRemoved = { [weak self] profileIDs in
             guard let self else { return }
@@ -91,9 +99,17 @@ final class AppModel {
         }
         startIdleDisconnectSweep()
 
-        // The workspace survives a relaunch: tabs are saved on quit and
-        // recreated (without running anything) on the next start.
+        // The workspace survives a relaunch: tabs are saved on quit — and every few
+        // seconds, so a crash or a power cut doesn't take an unsaved script with it —
+        // and recreated (without running anything) on the next start.
         restoreOpenTabs()
+        Task { [weak self] in
+            while true {
+                try? await Task.sleep(for: .seconds(5))
+                guard let self else { return }
+                self.saveOpenTabs()
+            }
+        }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
                                                object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.saveOpenTabs() }
@@ -136,7 +152,7 @@ final class AppModel {
             mcpError = nil
         } catch {
             mcpRunning = false
-            mcpError = "Could not listen on port \(MCPSettings.port): \(error.localizedDescription)"
+            mcpError = String(localized: "Could not listen on port \(String(MCPSettings.port)): \(error.localizedDescription)")
             // A relaunch can lose the race for the port against its own dying
             // predecessor — retry briefly before giving up until a settings change.
             guard attempt < 5 else { return }
@@ -154,7 +170,7 @@ final class AppModel {
         return session.isReady ? session : nil
     }
 
-    /// See `presentAfterTunnel`: the MCP paths need the live tunnel just the same.
+    /// See `present(_:_:)`: the MCP paths need the live tunnel just the same.
     private func openTunnelIfNeeded(for profile: ConnectionProfile) async throws {
         guard profile.ssh != nil else { return }
         guard await ensureSessionReady(profileID: profile.id) != nil else {
@@ -167,7 +183,7 @@ final class AppModel {
                       structure: Bool, data: Bool, gzip: Bool) async throws -> MCPExportResult {
         try await openTunnelIfNeeded(for: profile)
         let target = ExportTarget(profileID: profile.id, schemas: schemas, tables: tables)
-        guard let context = exportContext(for: target) else {
+        guard let context = try await exportContext(for: target) else {
             throw MCPToolError("Could not resolve connection details.")
         }
         let serverMajor = context.serverVersion.flatMap(DumpTool.majorVersion)
@@ -193,7 +209,7 @@ final class AppModel {
     /// Import driven by MCP, after approval.
     func runMCPImport(profile: ConnectionProfile, filePath: String) async throws -> MCPImportResult {
         try await openTunnelIfNeeded(for: profile)
-        guard let context = exportContext(for: ExportTarget(profileID: profile.id)) else {
+        guard let context = try await exportContext(for: ExportTarget(profileID: profile.id)) else {
             throw MCPToolError("Could not resolve connection details.")
         }
         let url = URL(fileURLWithPath: filePath)
@@ -230,6 +246,7 @@ final class AppModel {
 
     /// Set when a run needs the user to choose subselect vs. whole statement.
     var pendingRun: RunChoice?
+    @ObservationIgnored private var pendingRunTab: QueryTab?
     var showingRunChoice = false
 
     /// A multi-statement selection waiting for the user to confirm it.
@@ -237,6 +254,8 @@ final class AppModel {
         let steps: [SQLBatchStep]
         /// Safety warnings across the whole selection (DELETE without WHERE, …).
         let warnings: [SQLSafety.Warning]
+        /// Some statement writes to a connection marked read-only.
+        let writesToReadOnly: Bool
         let tab: QueryTab
     }
     var pendingBatch: PendingBatch?
@@ -244,17 +263,44 @@ final class AppModel {
 
     /// Confirmation before writing to a read-only connection.
     var showingReadOnlyConfirm = false
-    @ObservationIgnored private var pendingCommitTab: QueryTab?
 
     /// Confirmation before running a destructive statement (DROP / TRUNCATE /
     /// DELETE or UPDATE without WHERE).
     var showingDestructiveConfirm = false
-    var destructiveWarnings: [SQLSafety.Warning] = []
-    @ObservationIgnored private var pendingDestructiveSQL: String?
-    @ObservationIgnored private var pendingScriptTab: QueryTab?
+    /// What the destructive confirmation warns about.
+    private(set) var destructiveSummary = ""
+    /// The write one of the two confirmations above is about, on the tab it was started
+    /// from — the active one may be another by the time the user answers.
+    @ObservationIgnored private var pendingWrite: (tab: QueryTab, start: () -> Void)?
 
-    var destructiveSummary: String {
-        destructiveWarnings.map(\.risk.explanation).joined(separator: "\n")
+    /// Starts `start`, asking first when it is destructive or writes to a connection
+    /// marked read-only.
+    private func confirming(_ tab: QueryTab, warnings: [SQLSafety.Warning], writes: Bool,
+                            _ start: @escaping () -> Void) {
+        let isReadOnly = writes && isReadOnly(tab)
+        guard !warnings.isEmpty || isReadOnly else { return start() }
+        pendingWrite = (tab, start)
+        guard !warnings.isEmpty else {
+            showingReadOnlyConfirm = true
+            return
+        }
+        var lines: [String] = []
+        for text in warnings.map(\.risk.explanation) where !lines.contains(text) { lines.append(text) }
+        if isReadOnly { lines.append(String(localized: "You marked this connection read-only.")) }
+        destructiveSummary = lines.joined(separator: "\n")
+        showingDestructiveConfirm = true
+    }
+
+    func confirmWrite() {
+        guard let pending = pendingWrite else { return }
+        pendingWrite = nil
+        pending.start()
+    }
+
+    func cancelWrite() {
+        // A cancelled ⇧⌘E leaves no run behind to consume the expectation.
+        pendingWrite?.tab.expectedPlan = nil
+        pendingWrite = nil
     }
 
     /// Runs `sql` on the active tab, asking first when it looks destructive.
@@ -281,7 +327,7 @@ final class AppModel {
         guard let pending = pendingParameterRun else { return }
         pendingParameterRun = nil
         lastParameterValues.merge(values) { _, new in new }
-        let pipeline = consolePipeline(for: pending.tab)
+        let pipeline = console.pipeline(for: pending.tab)
         if let steps = pending.steps {
             let filled = steps.map {
                 SQLBatchStep(number: $0.number,
@@ -294,18 +340,13 @@ final class AppModel {
         let checkSQL = pending.checkSQL.map {
             pipeline.substituteParameters(in: $0, values: values)
         }
+        // A plan is recognized by the statement that asked for it.
+        if pending.tab.expectedPlan?.sql == pending.sql { pending.tab.expectedPlan?.sql = sql }
         runChecked(sql, checking: checkSQL, on: pending.tab)
     }
 
-    /// The engine's console strategy: which scans and rewrites a run goes
-    /// through. Redis skips the SQL-only ones by construction, not by ad-hoc
-    /// engine checks at every call site.
-    private func consolePipeline(for tab: QueryTab) -> any ConsolePipeline {
-        (tab.session?.engine ?? .postgres).consolePipeline
-    }
-
     private func runChecked(_ sql: String, checking checkSQL: String? = nil, on tab: QueryTab) {
-        let pipeline = consolePipeline(for: tab)
+        let pipeline = console.pipeline(for: tab)
         // Placeholders (`:name` in SQL) pause the run for their values first.
         let parameterNames = pipeline.parameterNames(in: sql)
         guard parameterNames.isEmpty else {
@@ -313,34 +354,14 @@ final class AppModel {
                                                       names: parameterNames, tab: tab)
             return
         }
-        let warnings = pipeline.safetyWarnings(in: checkSQL ?? sql)
-        guard warnings.isEmpty else {
-            destructiveWarnings = warnings
-            pendingDestructiveSQL = sql
-            showingDestructiveConfirm = true
-            return
+        let checked = checkSQL ?? sql
+        confirming(tab, warnings: pipeline.safetyWarnings(in: checked), writes: pipeline.mayWrite(checked)) {
+            [console] in tab.task = Task { await console.run(tab, sqlToRun: sql) }
         }
-        tab.task = Task { await console.run(tab, sqlToRun: sql) }
     }
 
-    func confirmDestructiveRun() {
-        destructiveWarnings = []
-        if let scriptTab = pendingScriptTab {
-            pendingScriptTab = nil
-            scriptTab.task = Task { await console.runScript(scriptTab) }
-            return
-        }
-        guard let sql = pendingDestructiveSQL, let tab = console.activeTab else { return }
-        pendingDestructiveSQL = nil
-        tab.task = Task { await console.run(tab, sqlToRun: sql) }
-    }
-
-    func cancelDestructiveRun() {
-        pendingDestructiveSQL = nil
-        pendingScriptTab = nil
-        destructiveWarnings = []
-        // A cancelled ⇧⌘E leaves no run behind to consume the expectation.
-        console.activeTab?.expectedPlan = nil
+    private func isReadOnly(_ tab: QueryTab) -> Bool {
+        tab.session.flatMap { connections.profile(id: $0.id) }?.isReadOnly ?? false
     }
 
     var currentIsReadOnly: Bool {
@@ -469,6 +490,9 @@ final class AppModel {
     /// before; only a genuinely new connection attempt is deferred to `connect`.
     // MARK: Tab restoration
 
+    /// What the file holds, so an unchanged workspace isn't written again.
+    @ObservationIgnored private var savedTabs: SavedTabsDocument?
+
     /// Snapshots the open tabs (shape only, no results) for the next launch.
     private func saveOpenTabs() {
         let document = SavedTabsDocument(
@@ -499,6 +523,8 @@ final class AppModel {
             },
             activeIndex: console.tabs.firstIndex(where: { $0.id == console.activeTabID }),
             layout: encodePane(console.workspace.root))
+        guard document != savedTabs else { return }
+        savedTabs = document
         SavedTabsStore.save(document)
     }
 
@@ -639,8 +665,12 @@ final class AppModel {
     func selectConnection(_ profileID: UUID) {
         guard let profile = connections.profile(id: profileID) else { return }
         let session = ensureSession(profile: profile)
-        if console.activeTab == nil { console.addTab() }
-        console.activeTab?.session = session
+        if let tab = console.activeTab {
+            console.rebind(tab, to: session)
+            guard tab.session === session else { return }
+        } else {
+            console.addTab(boundTo: session)
+        }
         if !session.isReady, !session.isConnecting {
             Task { await openSession(session, profile: profile) }
         }
@@ -657,7 +687,7 @@ final class AppModel {
     }
 
     func disconnect(profileID: UUID) {
-        guard let session = console.session(for: profileID) else { return }
+        guard let session = console.session(for: profileID), console.confirmsDisconnecting([session]) else { return }
         Task { await session.close() }
     }
 
@@ -669,7 +699,9 @@ final class AppModel {
 
     /// Disconnects every live or connecting session (the toolbar "Disconnect All").
     func disconnectAll() {
-        for session in console.sessions where session.isReady || session.isConnecting {
+        let live = console.sessions.filter { $0.isReady || $0.isConnecting }
+        guard console.confirmsDisconnecting(live) else { return }
+        for session in live {
             Task { await session.close() }
         }
     }
@@ -700,7 +732,11 @@ final class AppModel {
                 // can start in the gap between scheduling this task and it running,
                 // and a running query or unsaved edits mean the tab is still very much
                 // in use even without a fresh timestamp.
-                guard !console.tabs.contains(where: { $0.session === session && ($0.isRunning || $0.hasEdits) })
+                // A console's transaction, temporary tables and `SET`s would go down
+                // with the connection, so those keep it open too.
+                guard await !session.holdsState(),
+                      now.timeIntervalSince(session.lastActivityAt) >= Self.idleDisconnectAfter,
+                      !console.tabs.contains(where: { $0.session === session && ($0.isRunning || $0.hasEdits) })
                 else { return }
                 await session.close(reason: "Disconnected after 5 minutes idle")
             }
@@ -710,6 +746,7 @@ final class AppModel {
     func reconnect(profileID: UUID) {
         guard let profile = connections.profile(id: profileID) else { return }
         let session = ensureSession(profile: profile)
+        guard console.confirmsDisconnecting([session]) else { return }
         Task {
             await session.close()
             await openSession(session, profile: profile)
@@ -722,7 +759,7 @@ final class AppModel {
     func switchDatabase(profileID: UUID, to database: String) {
         guard let profile = connections.profile(id: profileID) else { return }
         let session = ensureSession(profile: profile)
-        guard session.database != database else { return }
+        guard session.database != database, console.confirmsDisconnecting([session]) else { return }
         session.preferredDatabase = database
         Task {
             await session.close()
@@ -749,10 +786,7 @@ final class AppModel {
 
     func introspect(profileID: UUID) {
         guard let session = console.session(for: profileID) else { return }
-        Task {
-            await session.refreshSchema()
-            if let schema = session.schema { cacheSchema(schema, for: profileID) }
-        }
+        Task { await session.refreshSchema() }
     }
 
     func isConnected(profileID: UUID) -> Bool { console.session(for: profileID)?.isReady ?? false }
@@ -784,14 +818,12 @@ final class AppModel {
     private func openSession(_ session: ConnectionSession, profile: ConnectionProfile) async {
         let secrets: Secrets
         do {
-            secrets = try connections.loadSecrets(for: profile)
+            secrets = try await connections.secrets(for: profile)
         } catch {
-            session.reportFailure(
-                String(localized: "Keychain access was denied. Click Connect again to allow it."))
+            session.reportFailure(ConnectionsModel.keychainMessage(for: error))
             return
         }
         await session.open(profile: profile, secrets: secrets)
-        if let schema = session.schema { cacheSchema(schema, for: profile.id) }
         // A contradicted SSH host key needs a decision, not just an error line —
         // surface the blocking dialog with the "trust the new key" way out.
         if let mismatch = session.hostKeyMismatch {
@@ -975,9 +1007,7 @@ final class AppModel {
                 if session.isConnecting {
                     // Someone else (the organizer) is already connecting — wait for
                     // it rather than starting a second connect or failing the load.
-                    while session.isConnecting, !Task.isCancelled {
-                        try? await Task.sleep(for: .milliseconds(50))
-                    }
+                    await session.settled()
                 } else {
                     await openSession(session, profile: profile)
                 }
@@ -1002,12 +1032,9 @@ final class AppModel {
     }
 
     func runActiveQuery() {
-        guard let tab = console.activeTab, tab.kind != .diagram else { return }
+        guard let tab = console.activeTab, tab.kind != .diagram, !tab.isRunning else { return }
         if tab.hasEdits {
-            if currentIsReadOnly {
-                pendingCommitTab = tab
-                showingReadOnlyConfirm = true
-            } else {
+            confirming(tab, warnings: [], writes: true) { [console] in
                 tab.task = Task { await console.commitEdits(tab) }
             }
             return
@@ -1025,16 +1052,18 @@ final class AppModel {
         // A selection spanning several statements runs all of them. One statement —
         // or a fragment of one — falls through to the ordinary path, so highlighting
         // a bit of a query and running it behaves exactly as it always has.
-        let steps = SQLBatch.steps(in: tab.sql, selectedUTF16Range: tab.selectedRange)
+        let steps = console.pipeline(for: tab).selectionSteps(in: tab.sql, range: tab.selectedRange)
         if steps.count > 1 {
             startBatch(steps, on: tab)
             return
         }
         switch console.resolveRunTarget(tab) {
         case .statement(let sql):
-            runChecked(sql.isEmpty ? tab.sql : sql, on: tab)
+            guard !sql.isEmpty else { return NSSound.beep() }
+            runChecked(sql, on: tab)
         case .ambiguous(let choice):
             pendingRun = choice
+            pendingRunTab = tab
             showingRunChoice = true
         }
     }
@@ -1045,7 +1074,7 @@ final class AppModel {
     /// scanned at once, so one prompt covers every step and a `:name` shared
     /// between statements is asked about only once.
     private func startBatch(_ steps: [SQLBatchStep], on tab: QueryTab) {
-        let pipeline = consolePipeline(for: tab)
+        let pipeline = console.pipeline(for: tab)
         var parameterNames: [String] = []
         for step in steps {
             for name in pipeline.parameterNames(in: step.sql) where !parameterNames.contains(name) {
@@ -1061,11 +1090,13 @@ final class AppModel {
         // "Don't ask again" silences the reminder that a selection holds several
         // statements — never a destructive-statement warning. A convenience checkbox
         // must not be able to switch off the guard against an unqualified DELETE.
-        guard BatchRunSettings.confirms || !warnings.isEmpty else {
+        let writesToReadOnly = isReadOnly(tab) && steps.contains { pipeline.mayWrite($0.sql) }
+        guard BatchRunSettings.confirms || !warnings.isEmpty || writesToReadOnly else {
             tab.task = Task { await console.runBatch(tab, steps: steps) }
             return
         }
-        pendingBatch = PendingBatch(steps: steps, warnings: warnings, tab: tab)
+        pendingBatch = PendingBatch(steps: steps, warnings: warnings,
+                                    writesToReadOnly: writesToReadOnly, tab: tab)
         showingBatchConfirm = true
     }
 
@@ -1076,7 +1107,6 @@ final class AppModel {
     }
 
     func cancelBatchRun() { pendingBatch = nil }
-
 
     /// ⌘R: refresh whatever the active tab shows — re-run a console query, reload a
     /// table view, or rebuild a diagram — reconnecting a dropped session first
@@ -1097,15 +1127,16 @@ final class AppModel {
     var canRefreshActiveTab: Bool { console.activeTab != nil }
 
     func runResolved(_ sql: String) {
-        guard let tab = console.activeTab else { return }
+        guard let tab = pendingRunTab else { return }
         pendingRun = nil
+        pendingRunTab = nil
         runChecked(sql, on: tab)
     }
 
     var canExplain: Bool {
         guard let tab = console.activeTab, let session = tab.session, !tab.isRunning,
               tab.kind != .diagram,
-              session.engine.consolePipeline.supportsExplain else { return false }
+              session.pipeline.supportsExplain else { return false }
         // Running anything replaces the result and clears pending edits — don't let
         // a reflexive ⌘E eat unsaved changes.
         return !tab.hasEdits
@@ -1114,8 +1145,7 @@ final class AppModel {
     /// Disabled where the dialect has no separate analyzing form (SQLite's
     /// EXPLAIN QUERY PLAN is its only plan statement).
     var canExplainAnalyze: Bool {
-        guard canExplain, let engine = console.activeTab?.session?.engine else { return false }
-        let dialect = engine.dialect
+        guard canExplain, let dialect = console.activeTab?.session?.dialect else { return false }
         return dialect.explainPrefix(analyze: true).prefix != dialect.explainPrefix(analyze: false).prefix
     }
 
@@ -1128,13 +1158,13 @@ final class AppModel {
               !tab.isRunning, !tab.hasEdits,
               // No plans for this engine (Redis): the dialect's empty prefix
               // would otherwise run the command itself, bypassing every scan.
-              session.engine.consolePipeline.supportsExplain else { return }
+              session.pipeline.supportsExplain else { return }
         let sql: String
         if tab.kind == .data {
             sql = tab.sql   // the generated SELECT for this data view
         } else {
             switch console.resolveRunTarget(tab) {
-            case .statement(let statement): sql = statement.isEmpty ? tab.sql : statement
+            case .statement(let statement): sql = statement
             case .ambiguous(let choice): sql = choice.statement
             }
         }
@@ -1144,33 +1174,22 @@ final class AppModel {
         // an engine without one for this mode keeps the raw-grid behavior.
         let prefix: String
         let executes: Bool
-        if let structured = session.engine.dialect.structuredExplain(analyze: analyze) {
+        if let structured = session.dialect.structuredExplain(analyze: analyze) {
             (prefix, executes) = (structured.prefix, structured.executes)
             tab.expectedPlan = .init(sql: prefix + trimmed, format: structured.format,
                                      analyze: analyze)
         } else {
-            (prefix, executes) = session.engine.dialect.explainPrefix(analyze: analyze)
+            (prefix, executes) = session.dialect.explainPrefix(analyze: analyze)
             tab.expectedPlan = nil
         }
         let prefixed = prefix + trimmed
-        if executes {
-            runChecked(prefixed, checking: trimmed, on: tab)
-        } else {
-            tab.task = Task { await console.run(tab, sqlToRun: prefixed) }
-        }
+        // Plain EXPLAIN only plans, so the statement inside it needs no confirmation.
+        runChecked(prefixed, checking: executes ? trimmed : prefixed, on: tab)
     }
-
-    func confirmReadOnlyCommit() {
-        guard let tab = pendingCommitTab else { return }
-        pendingCommitTab = nil
-        tab.task = Task { await console.commitEdits(tab) }
-    }
-
-    func cancelReadOnlyCommit() { pendingCommitTab = nil }
 
     func stopActiveQuery() {
         guard let tab = console.activeTab else { return }
-        Task { await console.cancel(tab) }
+        console.cancel(tab)
     }
     func newTab() { console.addTab() }
     func closeActiveTab() { if let id = console.activeTabID { console.closeTab(id) } }
@@ -1181,13 +1200,8 @@ final class AppModel {
     }
 
     func refreshSchema() {
-        // Captured up front, not re-read after the await: switching connection during
-        // the refresh would otherwise cache one session's tree under the other's id.
         guard let session = console.activeSession else { return }
-        Task {
-            await session.refreshSchema()
-            if let schema = session.schema { cacheSchema(schema, for: session.id) }
-        }
+        Task { await session.refreshSchema() }
     }
     func showHistory() { showingHistory = true }
 
@@ -1203,8 +1217,7 @@ final class AppModel {
         let session = ensureSession(profile: profile)
         if !session.isReady, !session.isConnecting { await openSession(session, profile: profile) }
         if console.activeTab?.session?.id != session.id || console.activeTab?.kind != .console {
-            console.addTab()
-            console.activeTab?.session = session
+            console.addTab(boundTo: session)
         }
         return console.activeTab
     }
@@ -1306,9 +1319,9 @@ final class AppModel {
         console.discardPending(tab)
     }
 
-    /// Saves the active tab's result as CSV or JSON.
+    /// Saves the active tab's result to a file the user picks.
     func exportResult(format: ResultExport.Format) {
-        guard let tab = console.activeTab, let result = tab.result else { return }
+        guard let tab = console.activeTab, tab.result != nil else { return }
         let panel = NSSavePanel()
         panel.directoryURL = ExportSettings.directory
         // Connection name in the base, so `orders` from staging and production
@@ -1317,54 +1330,9 @@ final class AppModel {
         let base = tab.session.map { "\($0.name)_\(subject)" } ?? subject
         panel.nameFieldStringValue = ExportSettings.fileName(base: base, extension: format.fileExtension)
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        // Qualify the table for generated INSERTs so they can be replayed elsewhere.
-        let table = tab.dataSchema.map { "\($0).\(tab.dataTable ?? "")" } ?? tab.dataTable
-        // CSV and SQL stream the full result straight to disk — no row cap, nothing
-        // held in memory. JSON and XLSX keep the buffered in-memory path. Redis
-        // never streams: re-running the command server-side could mutate data
-        // (SPOP/INCR), so its exports snapshot the visible result instead.
-        let streamFormat: StreamingResultExport.Format?
-        if tab.session?.engine.isKeyValue == true {
-            streamFormat = nil
-        } else {
-            switch format {
-            case .csv: streamFormat = .csv
-            case .sql: streamFormat = .sql
-            case .json, .xlsx: streamFormat = nil
-            }
-        }
-        if let streamFormat {
-            // Held on the tab so the status bar's Stop can cancel it.
-            tab.exportTask = Task {
-                if await console.streamExport(tab, format: streamFormat, table: table, to: url),
-                   ExportSettings.revealAfterExport {
-                    NSWorkspace.shared.activateFileViewerSelecting([url])
-                }
-            }
-            return
-        }
-        // Encode and write off the main actor — an XLSX workbook over a large grid
-        // beachballed the UI. `result` is an immutable Sendable snapshot here.
-        let snapshot = result
         Task {
-            // One indivisible encode: it can be watched but not measured, and not
-            // stopped either — hence no progress and no Stop on this one.
-            let job = backgroundJobs.start(title: String(localized: "Exporting \(url.lastPathComponent)"),
-                                           detail: String(localized: "Encoding…"),
-                                           fileURL: url)
-            do {
-                try await Task.detached(priority: .userInitiated) {
-                    let data = try ResultExport.data(from: snapshot, format: format, table: table)
-                    try data.write(to: url, options: .atomic)
-                }.value
-                backgroundJobs.finish(job, state: .succeeded)
-                if ExportSettings.revealAfterExport {
-                    NSWorkspace.shared.activateFileViewerSelecting([url])
-                }
-            } catch {
-                backgroundJobs.finish(job, state: .failed(error.localizedDescription))
-                tab.errorMessage = String(
-                    localized: "Could not write \(url.lastPathComponent): \(error.localizedDescription)")
+            if await console.export(tab, format: format, to: url), ExportSettings.revealAfterExport {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
             }
         }
     }
@@ -1374,8 +1342,8 @@ final class AppModel {
     // MARK: Export (pg_dump / mysqldump)
 
     let dumpService = DumpService()
-    var exportTarget: ExportTarget?
-    var importTarget: ImportTarget?
+    var exportSheet: DumpSheet?
+    var importSheet: DumpSheet?
     /// Export/import of the connections themselves (`.tessera` files).
     var connectionTransfer: ConnectionTransfer?
 
@@ -1411,59 +1379,55 @@ final class AppModel {
     }
 
     func importConnection(profileID: UUID) {
-        presentAfterTunnel(profileID) { $0.importTarget = ImportTarget(profileID: profileID) }
-    }
-
-    /// Import reuses the same resolved connection details as export.
-    func importContext(for target: ImportTarget) -> ExportContext? {
-        exportContext(for: ExportTarget(profileID: target.profileID))
+        // Import needs the same connection details as export.
+        present(ExportTarget(profileID: profileID)) { $0.importSheet = $1 }
     }
 
     /// Whole database — from the connection's Export… or the database node.
     func exportConnection(profileID: UUID) {
-        presentAfterTunnel(profileID) { $0.exportTarget = ExportTarget(profileID: profileID) }
+        present(ExportTarget(profileID: profileID)) { $0.exportSheet = $1 }
     }
 
     func exportSchema(profileID: UUID, schema: String) {
-        presentAfterTunnel(profileID) { $0.exportTarget = ExportTarget(profileID: profileID, schemas: [schema]) }
+        present(ExportTarget(profileID: profileID, schemas: [schema])) { $0.exportSheet = $1 }
     }
 
     /// Dumps several schemas (all in the connection's current database) into one
     /// file — pg_dump takes a --schema flag per schema in a single invocation.
     func exportSchemas(profileID: UUID, schemas: [String]) {
-        presentAfterTunnel(profileID) { $0.exportTarget = ExportTarget(profileID: profileID, schemas: schemas) }
+        present(ExportTarget(profileID: profileID, schemas: schemas)) { $0.exportSheet = $1 }
     }
 
     func exportTable(profileID: UUID, schema: String, table: String) {
-        presentAfterTunnel(profileID) {
-            $0.exportTarget = ExportTarget(profileID: profileID, schemas: [schema], tables: [table])
-        }
+        present(ExportTarget(profileID: profileID, schemas: [schema], tables: [table])) { $0.exportSheet = $1 }
     }
 
     /// Dumps several tables (all in the same schema) into one file — pg_dump/mysqldump
     /// both already accept a list of tables in a single invocation.
     func exportTables(profileID: UUID, schema: String, tables: [String]) {
-        presentAfterTunnel(profileID) {
-            $0.exportTarget = ExportTarget(profileID: profileID, schemas: [schema], tables: tables)
-        }
+        present(ExportTarget(profileID: profileID, schemas: [schema], tables: tables)) { $0.exportSheet = $1 }
     }
 
     /// Dump/restore tools reach a tunnelled database only through the live tunnel, so
     /// such a connection is opened first; a failed connect shows on the session and
     /// the sheet stays closed. Direct connections present straight away.
-    private func presentAfterTunnel(_ profileID: UUID, _ present: @escaping (AppModel) -> Void) {
-        guard connections.profile(id: profileID)?.ssh != nil else { present(self); return }
+    private func present(_ target: ExportTarget, _ show: @escaping (AppModel, DumpSheet) -> Void) {
         Task {
-            guard await ensureSessionReady(profileID: profileID) != nil else { return }
-            present(self)
+            if connections.profile(id: target.profileID)?.ssh != nil {
+                guard await ensureSessionReady(profileID: target.profileID) != nil else { return }
+            }
+            do { show(self, DumpSheet(context: try await exportContext(for: target))) } catch {
+                connections.secretsFailure = ConnectionsModel.keychainMessage(for: error)
+            }
         }
     }
 
     /// Everything the export sheet needs, resolved from the live session when possible
     /// (so an SSH-tunnelled connection dumps through the local tunnel endpoint).
-    func exportContext(for target: ExportTarget) -> ExportContext? {
+    func exportContext(for target: ExportTarget) async throws -> ExportContext? {
         guard let profile = connections.profile(id: target.profileID),
               !profile.kind.isFileBased, !profile.kind.isKeyValue else { return nil }   // no SQL dump
+        let password = try await connections.secrets(for: profile).databasePassword
         let session = console.session(for: target.profileID)
         guard let endpoint = DumpTool.endpoint(for: profile, live: session?.endpoint) else { return nil }
         return ExportContext(
@@ -1473,7 +1437,7 @@ final class AppModel {
             port: endpoint.port,
             user: profile.username,
             database: session?.database ?? profile.database,
-            password: (try? connections.loadSecrets(for: profile))?.databasePassword,
+            password: password,
             serverVersion: session?.serverVersion,
             schemas: target.schemas,
             tables: target.tables,
@@ -1490,9 +1454,21 @@ final class AppModel {
     func editConnection(nodeID: UUID) {
         guard let profileID = connections.profileID(forNode: nodeID),
               let profile = connections.profile(id: profileID) else { return }
-        editingProfile = profile
-        editingSecrets = connections.secrets(for: profile)
-        showingEditConnection = true
+        withSecrets(of: profile) { app, secrets in
+            app.editingProfile = profile
+            app.editingSecrets = secrets
+            app.showingEditConnection = true
+        }
+    }
+
+    /// Opens a form that shows — and on saving writes back — the stored passwords. Without
+    /// them it must not open: saving would replace them with the empty fields.
+    private func withSecrets(of profile: ConnectionProfile, _ show: @escaping (AppModel, Secrets) -> Void) {
+        Task {
+            do { show(self, try await connections.secrets(for: profile)) } catch {
+                connections.secretsFailure = ConnectionsModel.keychainMessage(for: error)
+            }
+        }
     }
 
     // MARK: Duplicate connection
@@ -1509,10 +1485,12 @@ final class AppModel {
     func duplicateConnection(nodeID: UUID) {
         guard let profileID = connections.profileID(forNode: nodeID),
               let profile = connections.profile(id: profileID) else { return }
-        duplicatingProfile = profile
-        duplicatingSecrets = connections.secrets(for: profile)
-        duplicateParent = connections.organizer.location(of: nodeID)?.parent
-        showingDuplicateConnection = true
+        withSecrets(of: profile) { app, secrets in
+            app.duplicatingProfile = profile
+            app.duplicatingSecrets = secrets
+            app.duplicateParent = app.connections.organizer.location(of: nodeID)?.parent
+            app.showingDuplicateConnection = true
+        }
     }
 
     func finishDuplicate(_ profile: ConnectionProfile, secrets: Secrets) {
@@ -1582,16 +1560,12 @@ final class AppModel {
         guard let tab = loadFileIntoTab(url: url, text: text) else { return }
         // Through the engine's pipeline, not the SQL scan directly: a file of
         // Redis commands must get the FLUSH confirmation too.
-        let pipeline = consolePipeline(for: tab)
-        let warnings = pipeline.scriptStatements(in: text)
-            .flatMap { pipeline.safetyWarnings(in: $0) }
-        guard warnings.isEmpty else {
-            destructiveWarnings = warnings
-            pendingScriptTab = tab
-            showingDestructiveConfirm = true
-            return
+        let pipeline = console.pipeline(for: tab)
+        let statements = pipeline.scriptStatements(in: text)
+        confirming(tab, warnings: statements.flatMap { pipeline.safetyWarnings(in: $0) },
+                   writes: statements.contains(where: pipeline.mayWrite)) { [console] in
+            tab.task = Task { await console.runScript(tab) }
         }
-        tab.task = Task { await console.runScript(tab) }
     }
 
     private func pickSQLFile() -> (URL, String)? {
@@ -1601,9 +1575,13 @@ final class AppModel {
         var types: [UTType] = [.plainText]
         if let sql = UTType(filenameExtension: "sql") { types.insert(sql, at: 0) }
         panel.allowedContentTypes = types
-        guard panel.runModal() == .OK, let url = panel.url,
-              let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-        return (url, text)
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        do {
+            return (url, try SQLFileText.decode(Data(contentsOf: url)))
+        } catch {
+            NSAlert(error: error).runModal()
+            return nil
+        }
     }
 
     @discardableResult

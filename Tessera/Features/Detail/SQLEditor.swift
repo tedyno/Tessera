@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 import DBKit
 
-/// SQL editor backed by `NSTextView`: regex syntax highlighting plus context-aware
+/// SQL editor backed by `NSTextView`: syntax highlighting plus context-aware
 /// autocompletion (SQL keywords, and schema/table/column names from the connected
 /// database). `focusTrigger` increments to request keyboard focus (⌘L).
 struct SQLEditor: NSViewRepresentable {
@@ -11,6 +11,8 @@ struct SQLEditor: NSViewRepresentable {
     /// Built once per schema generation by `ConnectionSession` — the editor must
     /// not rebuild it per keystroke.
     var completion: SQLCompletionEngine?
+    /// How the connected server reads literals, so the tint splits where a run would.
+    var syntax: SQLSyntax
     var focusTrigger: Int
     var cursor: Binding<Int>?
     /// Length of the selection at `cursor`, so ⌘↩ can run everything the user
@@ -79,6 +81,7 @@ struct SQLEditor: NSViewRepresentable {
         guard let textView = context.coordinator.textView as? CompletingTextView else { return }
         textView.onFocus = onFocus
         context.coordinator.completionEngine = completion
+        context.coordinator.syntax = syntax
         // A pane reuses one editor (and its coordinator) across tab switches, but the
         // coordinator captured these bindings when it was born against a different tab.
         // Refresh them each update so edits write back to the tab now shown — otherwise
@@ -88,6 +91,7 @@ struct SQLEditor: NSViewRepresentable {
         context.coordinator.selectionLength = selectionLength
         if textView.string != text {
             textView.string = text
+            context.coordinator.undo.removeAllActions()
             context.coordinator.previousLength = (text as NSString).length
             context.coordinator.textVersion &+= 1
             context.coordinator.highlight()
@@ -100,7 +104,7 @@ struct SQLEditor: NSViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(text: $text, cursor: cursor, selectionLength: selectionLength)
+        Coordinator(text: $text, cursor: cursor, selectionLength: selectionLength, syntax: syntax)
     }
 
     static let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
@@ -118,8 +122,19 @@ struct SQLEditor: NSViewRepresentable {
         /// from `updateNSView` — a cheap struct copy, never a rebuild. Nil while
         /// no session/schema exists.
         var completionEngine: SQLCompletionEngine?
+        /// A change re-splits the text: the connection may have turned out to read it
+        /// differently.
+        var syntax: SQLSyntax {
+            didSet {
+                guard syntax != oldValue else { return }
+                textVersion &+= 1
+                highlight()
+                scheduleDeferredWork()
+            }
+        }
 
-        init(text: Binding<String>, cursor: Binding<Int>?, selectionLength: Binding<Int>?) {
+        init(text: Binding<String>, cursor: Binding<Int>?, selectionLength: Binding<Int>?, syntax: SQLSyntax) {
+            self.syntax = syntax
             self.text = text
             self.cursor = cursor
             self.selectionLength = selectionLength
@@ -139,6 +154,11 @@ struct SQLEditor: NSViewRepresentable {
         }
 
         @objc private func viewportDidChange() { rehighlightVisible() }
+
+        /// The editor's own history. The window's would keep another tab's edits after its
+        /// text is swapped out, and ⌘Z would apply them to whatever is shown now.
+        let undo = UndoManager()
+        func undoManager(for view: NSTextView) -> UndoManager? { undo }
 
         func textDidChange(_ notification: Notification) {
             guard let textView else { return }
@@ -231,32 +251,14 @@ struct SQLEditor: NSViewRepresentable {
 
         // MARK: Highlighting
 
-        private static let keywords: Set<String> = [
-            "SELECT", "FROM", "WHERE", "JOIN", "LEFT", "RIGHT", "FULL", "INNER", "OUTER",
-            "CROSS", "ON", "USING", "GROUP", "BY", "ORDER", "LIMIT", "OFFSET", "INSERT",
-            "INTO", "VALUES", "UPDATE", "SET", "DELETE", "CREATE", "TABLE", "VIEW", "INDEX",
-            "DROP", "ALTER", "ADD", "COLUMN", "AND", "OR", "NOT", "NULL", "AS", "DISTINCT",
-            "IN", "LIKE", "ILIKE", "BETWEEN", "IS", "ASC", "DESC", "HAVING", "UNION", "ALL",
-            "CASE", "WHEN", "THEN", "ELSE", "END", "WITH", "RETURNING", "PRIMARY", "KEY",
-            "FOREIGN", "REFERENCES", "DEFAULT", "TRUE", "FALSE", "COUNT", "SUM", "AVG",
-            "MIN", "MAX", "COALESCE", "CAST",
-        ]
-
-        private static let keywordRegex = try! NSRegularExpression(
-            pattern: "\\b(" + keywords.joined(separator: "|") + ")\\b", options: [.caseInsensitive])
-        private static let stringRegex = try! NSRegularExpression(pattern: "'([^'\\\\]|\\\\.)*'")
-        private static let numberRegex = try! NSRegularExpression(pattern: "\\b\\d+(\\.\\d+)?\\b")
-        private static let commentRegex = try! NSRegularExpression(pattern: "--[^\\n]*")
-
         /// Colours what is on screen (plus a screenful of margin), not the whole
         /// document.
         ///
-        /// The four regex passes and the attribute writes are both proportional to
-        /// the range they cover, and this used to run over the entire text on every
-        /// keystroke — 38 ms per character in a 112 KB script, which is five dropped
-        /// frames. Scoping it to the viewport makes the cost of typing independent
-        /// of how long the file is; `rehighlightVisible` covers the rest as it
-        /// scrolls into view.
+        /// The attribute writes are proportional to the range they cover, and this used
+        /// to run over the entire text on every keystroke — 38 ms per character in a
+        /// 112 KB script, which is five dropped frames. Scoping it to the viewport makes
+        /// the cost of typing independent of how long the file is; `rehighlightVisible`
+        /// covers the rest as it scrolls into view.
         func highlight() {
             highlightedRange = nil        // a fresh pass, not a scroll: recolour now
             rehighlightVisible()
@@ -275,10 +277,10 @@ struct SQLEditor: NSViewRepresentable {
             let range = paddedRange(visible, length: length)
             storage.beginEditing()
             storage.setAttributes([.foregroundColor: NSColor.textColor, .font: SQLEditor.font], range: range)
-            color(Self.numberRegex, in: string, range: range, storage: storage, color: .systemBlue)
-            color(Self.keywordRegex, in: string, range: range, storage: storage, color: .systemPink)
-            color(Self.stringRegex, in: string, range: range, storage: storage, color: .systemRed)
-            color(Self.commentRegex, in: string, range: range, storage: storage, color: .secondaryLabelColor)
+            for span in SQLHighlighter.spans(of: string, in: range, syntax: syntax) {
+                let shown = NSIntersectionRange(span.range, range)
+                storage.addAttribute(.foregroundColor, value: Self.color(of: span.kind), range: shown)
+            }
             storage.endEditing()
             highlightedRange = range
             applyStatementTint()
@@ -302,10 +304,7 @@ struct SQLEditor: NSViewRepresentable {
 
         /// The visible range grown by a margin and out to line boundaries.
         ///
-        /// The margin means a short scroll needs no repaint, and starting at a line
-        /// boundary keeps a comment (`--` to end of line) whole. A string literal
-        /// running past the margin is the one thing this can miscolour — it is
-        /// recoloured the moment its opening quote scrolls into range.
+        /// The margin means a short scroll needs no repaint.
         private func paddedRange(_ visible: NSRange, length: Int) -> NSRange {
             guard length > 0 else { return NSRange(location: 0, length: 0) }
             // Wide enough that ordinary scrolling rarely repaints, small enough
@@ -324,10 +323,7 @@ struct SQLEditor: NSViewRepresentable {
         /// caret move is a lookup rather than a rescan of the whole document.
         private struct StatementSplit {
             let version: Int
-            let ranges: [NSRange]
-            /// Whether the editor holds more than one *runnable* statement — a
-            /// comment-only chunk ("-- done") is not one.
-            let isMulti: Bool
+            let outline: SQLStatements.Outline
         }
         private var split: StatementSplit?
         /// Bumped on every edit, so a split computed for older text is ignored.
@@ -348,30 +344,19 @@ struct SQLEditor: NSViewRepresentable {
             guard let textView else { return }
             let text = textView.string
             let version = textVersion
+            let syntax = syntax
             deferredTask?.cancel()
             deferredTask = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(120))
                 guard !Task.isCancelled else { return }
                 let computed = await Task.detached(priority: .userInitiated) {
-                    (ranges: SQLStatements.statementNSRanges(sql: text),
-                     isMulti: Self.isMultiStatement(text))
+                    SQLStatements.outline(of: text, syntax: syntax)
                 }.value
                 guard !Task.isCancelled, let self, self.textVersion == version else { return }
-                self.split = StatementSplit(version: version, ranges: computed.ranges,
-                                            isMulti: computed.isMulti)
+                self.split = StatementSplit(version: version, outline: computed)
                 self.applyStatementTint()
                 self.applyAliasRewrites()
             }
-        }
-
-        /// Comment-only chunks (a trailing "-- done") aren't statements.
-        /// `nonisolated` because it runs on the background task with the split.
-        nonisolated private static func isMultiStatement(_ text: String) -> Bool {
-            let real = SQLScript.statements(in: text).filter {
-                !SQLText.maskLiteralsAndComments($0)
-                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            }
-            return real.count > 1
         }
 
         /// Faint background under the statement ⌘↩ would run — only shown when
@@ -392,9 +377,8 @@ struct SQLEditor: NSViewRepresentable {
                 if clamped.length > 0 { storage.removeAttribute(.backgroundColor, range: clamped) }
                 tintedRange = nil
             }
-            guard split.isMulti,
-                  var range = SQLStatements.statement(at: textView.selectedRange().location,
-                                                      in: split.ranges),
+            guard split.outline.statementCount > 1,
+                  var range = split.outline.range(at: textView.selectedRange().location),
                   range.upperBound <= ns.length
             else { return }
             // Trim surrounding whitespace so the tint hugs the SQL, not the gaps.
@@ -419,12 +403,13 @@ struct SQLEditor: NSViewRepresentable {
         /// without touching the rest of the document.
         private var tintedRange: NSRange?
 
-        private func color(_ regex: NSRegularExpression, in string: String, range: NSRange,
-                           storage: NSTextStorage, color: NSColor) {
-            regex.enumerateMatches(in: string, range: range) { match, _, _ in
-                if let r = match?.range { storage.addAttribute(.foregroundColor, value: color, range: r) }
+        private static func color(of kind: SQLHighlighter.Kind) -> NSColor {
+            switch kind {
+            case .keyword: .systemPink
+            case .string: .systemRed
+            case .number: .systemBlue
+            case .comment: .secondaryLabelColor
             }
         }
-
     }
 }

@@ -212,7 +212,7 @@ struct PaneView: View {
             .buttonStyle(.glassPillProminent)
             .disabled(tab.session?.status == .connecting || tab.isRunning || tab.session == nil)
 
-            Button { Task { await model.cancel(tab) } } label: {
+            Button { model.cancel(tab) } label: {
                 Label("Stop", systemImage: "stop.fill").labelStyle(.iconOnly)
             }
             .buttonStyle(.glassPill)
@@ -282,6 +282,7 @@ struct PaneView: View {
     private func editor(_ tab: QueryTab) -> some View {
         SQLEditor(text: Binding(get: { tab.sql }, set: { tab.sql = $0 }),
                   completion: tab.session?.completionEngine,
+                  syntax: tab.session?.dialect.syntax ?? .postgres,
                   focusTrigger: isFocused ? focusTrigger : 0,
                   cursor: Binding(get: { tab.cursorPosition }, set: { tab.cursorPosition = $0 }),
                   selectionLength: Binding(get: { tab.selectionLength },
@@ -466,10 +467,10 @@ struct PaneView: View {
     private func explainMenu(_ tab: QueryTab) -> some View {
         // Engines without query plans (Redis) hide the menu instead of offering
         // a no-op.
-        if tab.session?.engine.consolePipeline.supportsExplain != false {
+        if tab.session?.pipeline.supportsExplain != false {
             Menu {
                 Button("Explain") { model.activate(tab); onExplain(false) }
-                if let dialect = tab.session?.engine.dialect,
+                if let dialect = tab.session?.dialect,
                    dialect.explainPrefix(analyze: true).prefix != dialect.explainPrefix(analyze: false).prefix {
                     Button("Explain Analyze") { model.activate(tab); onExplain(true) }
                 }
@@ -555,7 +556,8 @@ struct PaneView: View {
 
     private func dataSQLView(_ tab: QueryTab) -> some View {
         // Flush, like the query editor — no boxed chrome around the generated SQL.
-        SQLEditor(text: .constant(tab.sql), completion: nil, focusTrigger: 0, cursor: nil, readOnly: true)
+        SQLEditor(text: .constant(tab.sql), completion: nil,
+                  syntax: tab.session?.dialect.syntax ?? .postgres, focusTrigger: 0, cursor: nil, readOnly: true)
             .frame(height: 52)
     }
 }

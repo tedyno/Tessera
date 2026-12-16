@@ -1711,7 +1711,7 @@ struct ResultsTableView: NSViewRepresentable {
             guard let target = foreignKey(forColumn: col), let result = tab.result,
                   col < result.columns.count, let session = tab.session,
                   let value = cellString(row: row, col: col) else { return }
-            let literal = SQLTypes.literal(value, typeName: result.columns[col].typeName)
+            let literal = SQLTypes.literal(value, typeName: result.columns[col].typeName, dialect: session.dialect)
             onFollowForeignKey(target, "\(session.quote(target.column)) = \(literal)")
         }
 
@@ -1826,7 +1826,7 @@ struct ResultsTableView: NSViewRepresentable {
                   col < result.columns.count, let session = tab.session,
                   let value = cellString(row: row, col: col) else { return }
             let origin = origins[index]
-            let literal = SQLTypes.literal(value, typeName: result.columns[col].typeName)
+            let literal = SQLTypes.literal(value, typeName: result.columns[col].typeName, dialect: session.dialect)
             onFollowForeignKey(origin, "\(session.quote(origin.column)) = \(literal)")
         }
 
@@ -1882,12 +1882,13 @@ struct ResultsTableView: NSViewRepresentable {
                     block.cols.map { cellString(row: row, col: $0) }
                 }
             }
-            let table = tab.editSource.map { "\($0.schema).\($0.table)" }
-                ?? tab.dataTable ?? "table"
+            let dialect = tab.session?.dialect ?? DatabaseKind.postgres.dialect
+            let table = tab.editSource.map { RowEditSQL.qualifiedTable($0, dialect: dialect) }
+                ?? dialect.quote(tab.dataTable ?? "table")
             guard let text = GridClipboard.text(
                 format: clipboardFormat,
                 columns: block.cols.compactMap { $0 < result.columns.count ? result.columns[$0] : nil },
-                matrix: matrix, table: table) else { return }
+                matrix: matrix, table: table, dialect: dialect) else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
         }

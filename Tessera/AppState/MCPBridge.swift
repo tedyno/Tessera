@@ -171,17 +171,34 @@ final class MCPBridge: MCPDataSource {
 
     // MARK: Queries
 
-    func runReadQuery(connection: String, sql: String, limit: Int?) async throws -> MCPQueryResult {
+    /// Runs `work` on a connection of its own, closed afterwards. For reads the server
+    /// itself refuses every write on it, whatever the statement turns out to hide; a
+    /// write leaves no transaction or setting behind for the next one.
+    private func withSession<T>(_ connection: String, readOnly: Bool,
+                                _ work: (ConnectionSession, any DatabaseDriver) async throws -> T) async throws -> T {
         let session = try await readySession(connection)
-        guard let driver = session.driver else { throw MCPToolError("Not connected.") }
+        guard let shared = session.driver else { throw MCPToolError("Not connected.") }
+        session.touch()
+        let driver = try await shared.dedicatedSession(readOnly: readOnly)
+        do {
+            let value = try await work(session, driver)
+            await driver.close()
+            return value
+        } catch {
+            await driver.close()
+            throw error
+        }
+    }
+
+    func runReadQuery(connection: String, sql: String, limit: Int?) async throws -> MCPQueryResult {
         let cap = limit ?? (ExportSettings.maxRows > 0 ? ExportSettings.maxRows : nil)
         do {
-            let result = try await driver.execute(sql, maxRows: cap)
+            let result = try await withSession(connection, readOnly: true) { try await $1.execute(sql, maxRows: cap) }
             app.mcpAudit.record(tool: "run_query", connection: connection, detail: sql,
                                 outcome: "\(result.rows.count) rows")
             return MCPQueryResult(result)
         } catch {
-            let message = ConnectionSession.message(for: error)
+            let message = Self.message(for: error)
             app.mcpAudit.record(tool: "run_query", connection: connection, detail: sql,
                                 outcome: "failed: \(message)")
             throw MCPToolError(message)
@@ -201,7 +218,7 @@ final class MCPBridge: MCPDataSource {
                                 detail: sql, outcome: "auto-approved (approval not required)")
         } else {
             let outcome = await app.mcpApprovals.request(
-                title: "\(app.mcpClientLabel) wants to modify “\(connection)”",
+                title: String(localized: "\(app.mcpClientLabel) wants to modify “\(connection)”"),
                 connection: connection, detail: sql)
             guard outcome.isApproved else {
                 app.mcpAudit.record(tool: "run_query (write)", connection: connection,
@@ -209,16 +226,18 @@ final class MCPBridge: MCPDataSource {
                 throw MCPToolError(outcome.message("write"))
             }
         }
-        let session = try await readySession(connection)
-        guard let driver = session.driver else { throw MCPToolError("Not connected.") }
         do {
-            let result = try await driver.execute(sql, maxRows: nil)
+            let cap = ExportSettings.maxRows > 0 ? ExportSettings.maxRows : nil
+            let result = try await withSession(connection, readOnly: false) { session, driver in
+                let result = try await driver.execute(sql, maxRows: cap)
+                if SQLText.changesSchema(sql, syntax: session.dialect.syntax) { await session.refreshSchema() }
+                return result
+            }
             app.mcpAudit.record(tool: "run_query (write)", connection: connection,
                                 detail: sql, outcome: "applied")
-            await session.refreshSchema()
             return MCPQueryResult(result)
         } catch {
-            let message = ConnectionSession.message(for: error)
+            let message = Self.message(for: error)
             app.mcpAudit.record(tool: "run_query (write)", connection: connection,
                                 detail: sql, outcome: "failed: \(message)")
             throw MCPToolError(message)
@@ -235,47 +254,52 @@ final class MCPBridge: MCPDataSource {
         // Same rule as export_dump: reading is harmless, but writing a file to the
         // user's disk is theirs to allow, and they pick nothing about the path.
         let outcome = await app.mcpApprovals.request(
-            title: "\(app.mcpClientLabel) wants to export from “\(connection)”",
+            title: String(localized: "\(app.mcpClientLabel) wants to export from “\(connection)”"),
             connection: connection,
-            detail: "Save the result of this query as \(exportFormat.rawValue) "
-                  + "in your export folder:\n\n\(sql)")
+            detail: String(localized: "Save the result of this query as \(exportFormat.rawValue) in your export folder:") + "\n\n\(sql)")
         guard outcome.isApproved else {
             app.mcpAudit.record(tool: "export_result", connection: connection,
                                 detail: sql, outcome: outcome.auditLabel)
             throw MCPToolError(outcome.message("export"))
         }
 
-        let session = try await readySession(connection)
-        guard let driver = session.driver else { throw MCPToolError("Not connected.") }
         do {
             let url = ExportSettings.directory.appendingPathComponent(
                 ExportSettings.fileName(base: connection, extension: exportFormat.fileExtension))
 
-            // CSV and SQL stream the full result to disk with no cap — unless the
-            // caller asked for an explicit `limit`, which the buffered path honors.
-            let streamFormat: StreamingResultExport.Format?
-            switch exportFormat {
-            case .csv: streamFormat = .csv
-            case .sql: streamFormat = .sql
-            case .json, .xlsx: streamFormat = nil
+            // The full result is streamed to disk with no cap — unless the caller asked
+            // for an explicit `limit`, which the buffered path honors, or wants a
+            // workbook, which can't be written row by row.
+            let streamFormat: StreamingResultExport.Format? = switch exportFormat {
+            case .csv: .csv
+            case .json: .json
+            case .sql: .sql
+            case .xlsx: nil
             }
             if let streamFormat, limit == nil {
-                let summary = try await StreamingResultExport.export(
-                    sql, from: driver, format: streamFormat, to: url)
+                let summary = try await withSession(connection, readOnly: true) { session, driver in
+                    try await StreamingResultExport.export(
+                        sql, from: driver, format: streamFormat, dialect: session.dialect, to: url)
+                }
                 app.mcpAudit.record(tool: "export_result", connection: connection, detail: sql,
                                     outcome: "wrote \(url.path) (\(summary.rows) rows)")
                 return MCPExportResult(path: url.path, bytes: summary.bytes,
                                        rows: summary.rows, truncated: false)
             }
 
-            let cap = limit ?? (ExportSettings.maxRows > 0 ? ExportSettings.maxRows : nil)
-            let result = try await driver.execute(sql, maxRows: cap)
-            let data = try ResultExport.data(from: result, format: exportFormat)
-            try data.write(to: url, options: .atomic)
+            let cap = limit ?? XLSXWriter.maxRows
+            let (result, dialect) = try await withSession(connection, readOnly: true) { session, driver in
+                (try await driver.execute(sql, maxRows: cap), session.dialect)
+            }
+            let bytes = try await Task.detached(priority: .userInitiated) {
+                let data = try ResultExport.data(from: result, format: exportFormat, dialect: dialect)
+                try data.write(to: url, options: .atomic)
+                return data.count
+            }.value
             app.mcpAudit.record(tool: "export_result", connection: connection, detail: sql,
                                 outcome: "wrote \(url.path) (\(result.rows.count) rows"
                                        + (result.isTruncated ? ", truncated)" : ")"))
-            return MCPExportResult(path: url.path, bytes: data.count,
+            return MCPExportResult(path: url.path, bytes: bytes,
                                    rows: result.rows.count, truncated: result.isTruncated)
         } catch {
             let message = Self.message(for: error)
@@ -386,8 +410,10 @@ final class MCPBridge: MCPDataSource {
         let scope = tables.isEmpty ? (schemas.isEmpty ? "the whole database" : schemas.joined(separator: ", "))
                                    : tables.joined(separator: ", ")
         let outcome = await app.mcpApprovals.request(
-            title: "\(app.mcpClientLabel) wants to export “\(connection)”", connection: connection,
-            detail: "Dump \(scope)\(gzip ? " (gzipped)" : "") into your export folder.")
+            title: String(localized: "\(app.mcpClientLabel) wants to export “\(connection)”"), connection: connection,
+            detail: tables.isEmpty && schemas.isEmpty
+                ? String(localized: "Dump the whole database into your export folder.")
+                : String(localized: "Dump \(scope) into your export folder."))
         guard outcome.isApproved else {
             app.mcpAudit.record(tool: "export_dump", connection: connection,
                                 detail: scope, outcome: outcome.auditLabel)
@@ -416,8 +442,8 @@ final class MCPBridge: MCPDataSource {
             throw MCPToolError("No file at \(filePath).")
         }
         let outcome = await app.mcpApprovals.request(
-            title: "\(app.mcpClientLabel) wants to import into “\(connection)”", connection: connection,
-            detail: "Restore \(filePath). This writes to the database and can overwrite data.")
+            title: String(localized: "\(app.mcpClientLabel) wants to import into “\(connection)”"), connection: connection,
+            detail: String(localized: "Restore \(filePath). This writes to the database and can overwrite data."))
         guard outcome.isApproved else {
             app.mcpAudit.record(tool: "import_dump", connection: connection,
                                 detail: filePath, outcome: outcome.auditLabel)

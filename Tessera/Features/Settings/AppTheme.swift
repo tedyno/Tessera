@@ -41,7 +41,7 @@ enum AppTheme: String, CaseIterable, Identifiable {
     }
 
     /// Pins (or clears) the whole application's appearance to match the stored theme.
-    static func applyToApp() {
+    @MainActor static func applyToApp() {
         NSApplication.shared.appearance = current.nsAppearance
     }
 }

@@ -10,6 +10,7 @@ import AppKit
 /// `Contents/`, so it does **not** invalidate the code signature (nor the stable
 /// Keychain identity that signature anchors). Reapplied on launch and whenever the
 /// theme, backdrop, or system appearance changes.
+@MainActor
 enum ThemeIcon {
     static func apply() {
         let style = BackdropStyle.current

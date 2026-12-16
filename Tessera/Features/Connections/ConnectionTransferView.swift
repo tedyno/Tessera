@@ -85,7 +85,7 @@ struct ExportConnectionsView: View {
                 Spacer()
                 if result == nil {
                     Button("Cancel") { onClose() }
-                    Button("Export…") { export() }
+                    Button("Export…") { Task { await export() } }
                         .keyboardShortcut(.defaultAction)
                         .disabled(working || connections.profiles.isEmpty)
                 } else {
@@ -131,11 +131,13 @@ struct ExportConnectionsView: View {
         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([result.url]) }
     }
 
-    private func export() {
+    private func export() async {
         error = nil
+        working = true
+        defer { working = false }
         let bundle: ConnectionBundle
         do {
-            bundle = try connections.makeBundle()
+            bundle = try await connections.makeBundle()
         } catch {
             self.error = String(localized: "Tessera couldn't read the passwords from the Keychain, so nothing was exported.")
             return
@@ -150,18 +152,14 @@ struct ExportConnectionsView: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
         let password = ExportPassword.generate()
-        working = true
-        Task {
-            // The key derivation is deliberately slow; keep it off the main thread.
-            let outcome = await Task.detached(priority: .userInitiated) {
-                Result { try ConnectionBundleFile.write(bundle, password: password, to: url) }
-            }.value
-            working = false
-            switch outcome {
-            case .success: result = (url, password)
-            case .failure(let failure):
-                error = String(localized: "The file couldn't be written: \(failure.localizedDescription)")
-            }
+        // The key derivation is deliberately slow; keep it off the main thread.
+        let outcome = await Task.detached(priority: .userInitiated) {
+            Result { try ConnectionBundleFile.write(bundle, password: password, to: url) }
+        }.value
+        switch outcome {
+        case .success: result = (url, password)
+        case .failure(let failure):
+            error = String(localized: "The file couldn't be written: \(failure.localizedDescription)")
         }
     }
 
@@ -222,9 +220,9 @@ struct ImportConnectionsView: View {
                     Button("Done") { onClose() }.keyboardShortcut(.defaultAction)
                 } else if let bundle {
                     Button("Cancel") { onClose() }
-                    Button("Import") { apply(bundle) }
+                    Button("Import") { Task { await apply(bundle) } }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(connections.importPlan(for: bundle).added.isEmpty)
+                        .disabled(working || connections.importPlan(for: bundle).added.isEmpty)
                 } else {
                     Button("Cancel") { onClose() }
                     Button("Open") { unlock() }
@@ -286,9 +284,11 @@ struct ImportConnectionsView: View {
         }
     }
 
-    private func apply(_ bundle: ConnectionBundle) {
+    private func apply(_ bundle: ConnectionBundle) async {
+        working = true
+        defer { working = false }
         do {
-            imported = try connections.importBundle(bundle)
+            imported = try await connections.importBundle(bundle)
         } catch {
             self.error = String(localized: "The passwords couldn't be saved to the Keychain, so nothing was imported.")
         }

@@ -114,6 +114,15 @@ struct DetailStatusBar: View {
                     Text(summary).foregroundStyle(.green)
                 }
             }
+            if let tab = model.activeTab, tab.transaction != .none {
+                Label(tab.transaction == .failed ? "Transaction failed" : "Transaction open",
+                      systemImage: tab.transaction == .failed ? "exclamationmark.lock.fill" : "lock.open.fill")
+                    .foregroundStyle(tab.transaction == .failed ? .red : .orange)
+                    .help(tab.transaction == .failed
+                          ? "A statement failed, so the server refuses everything until you run ROLLBACK."
+                          : "Nobody else sees this console’s changes until you run COMMIT. ROLLBACK undoes them.")
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+            }
             Spacer()
             // Work that outlives the click that started it — exports, dumps,
             // restores — lives here rather than in whichever tab happened to start
@@ -183,6 +192,7 @@ struct DetailStatusBar: View {
         // badges slide in rather than snapping.
         .animation(.snappy(duration: 0.25), value: model.status)
         .animation(.snappy(duration: 0.2), value: model.activeTab?.resultIsReadOnly)
+        .animation(.snappy(duration: 0.2), value: model.activeTab?.transaction)
         .animation(.snappy(duration: 0.2), value: model.activeTab?.result?.isTruncated)
         // Clear of the window's rounded bottom corners — 12 pt let the first
         // item hug the curve.

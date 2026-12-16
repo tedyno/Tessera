@@ -51,10 +51,53 @@ final class QueryConsoleModel {
     /// Ensures the session is live, reconnecting on demand, before a query runs.
     /// Touches the session's activity clock on success, resetting the idle timer.
     private func ensureReady(_ session: ConnectionSession) async -> Bool {
-        if !session.isReady, !session.isConnecting { await reconnect(session) }
+        if session.isConnecting {
+            await session.settled()
+        } else if !session.isReady {
+            await reconnect(session)
+        }
         guard session.isReady else { return false }
         session.touch()
         return true
+    }
+
+    /// The connection a tab's statements go to: a console has one of its own, the other
+    /// kinds share the session's.
+    private func driver(for tab: QueryTab) async throws -> any DatabaseDriver {
+        guard let session = tab.session, await ensureReady(session), let shared = session.driver else {
+            throw ConnectionUnavailable(message: tab.session?.errorMessage ?? String(localized: "Not connected"))
+        }
+        guard tab.kind == .console else { return shared }
+        let console = try await session.consoleDriver(for: tab.id)
+        // Closed or pointed elsewhere while it was connecting.
+        guard tabs.contains(where: { $0 === tab }), tab.session === session else {
+            session.closeConsole(for: tab.id)
+            throw DatabaseError.cancelled
+        }
+        return console
+    }
+
+    /// Runs `work` on the tab's connection. When the way to the server turns out to be
+    /// gone (a tunnel after sleep, a restarted server), connects afresh and tries once
+    /// more: drivers report `connectionFailed` only before they send anything.
+    private func withDriver<T: Sendable>(
+        _ tab: QueryTab, _ work: @escaping @Sendable (any DatabaseDriver) async throws -> T
+    ) async throws -> T {
+        let generation = tab.session?.generation
+        do {
+            let driver = try await driver(for: tab)
+            return try await tab.perform { try await work(driver) }
+        } catch let error as DatabaseError {
+            guard case .connectionFailed = error, let session = tab.session, session.isReady else { throw error }
+            if session.generation == generation {
+                // Connecting afresh drops whatever else the session has going on.
+                guard !tabs.contains(where: { $0 !== tab && $0.session === session && $0.isRunning }),
+                      await !session.holdsState() else { throw error }
+                await reconnect(session)
+            }
+            let driver = try await driver(for: tab)
+            return try await tab.perform { try await work(driver) }
+        }
     }
 
     init() {
@@ -126,7 +169,7 @@ final class QueryConsoleModel {
     /// clears it as the current one so nothing keeps pointing at a deleted profile.
     func forgetSession(profileID: UUID) {
         guard let session = session(for: profileID) else { return }
-        closeTabs(Set(tabs.filter { $0.session === session }.map(\.id)))
+        closeTabs(Set(tabs.filter { $0.session === session }.map(\.id)), confirmed: true)
         if currentSession === session { currentSession = nil }
         sessions.removeAll { $0 === session }
         Task { await session.close() }
@@ -137,6 +180,8 @@ final class QueryConsoleModel {
     /// Fallback for sessions with no live schema: the persisted per-profile
     /// schema cache (the one search already uses). Set by AppModel.
     @ObservationIgnored var cachedSchemaProvider: ((UUID) -> DatabaseTree?)?
+    /// Called with every freshly read schema tree and its profile. Set by AppModel.
+    @ObservationIgnored var onSchemaLoaded: ((DatabaseTree, UUID) -> Void)?
     /// Where a long export reports itself. Set by AppModel.
     @ObservationIgnored var jobs: BackgroundJobsModel?
     /// The live schema when connected, else the last introspected one from the
@@ -165,6 +210,7 @@ final class QueryConsoleModel {
         if let existing = session(for: profile.id) { return existing }
         let session = ConnectionSession(profile: profile)
         session.log = connectionLog
+        session.onSchemaLoaded = { [weak self] in self?.onSchemaLoaded?($0, profile.id) }
         sessions.append(session)
         return session
     }
@@ -224,13 +270,73 @@ final class QueryConsoleModel {
         closeTabs([id])
     }
 
+    /// Asks before tabs go away with something only they hold: unsaved rows or an open
+    /// transaction.
+    func confirmsLoss(of doomed: [QueryTab], title: String, action: String) -> Bool {
+        var losses: [String] = []
+        if doomed.contains(where: { $0.transaction != .none }) {
+            losses.append(String(localized: "An open transaction will be rolled back."))
+        }
+        if doomed.contains(where: \.hasEdits) {
+            losses.append(String(localized: "Row changes that were not saved will be lost."))
+        }
+        guard !losses.isEmpty else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = losses.joined(separator: " ")
+        alert.addButton(withTitle: action).hasDestructiveAction = true
+        alert.addButton(withTitle: String(localized: "Cancel"))
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private func confirmsClosing(_ ids: Set<UUID>) -> Bool {
+        confirmsLoss(of: tabs.filter { ids.contains($0.id) },
+                     title: ids.count == 1 ? String(localized: "Close this tab?") : String(localized: "Close these tabs?"),
+                     action: String(localized: "Close"))
+    }
+
+    func confirmsQuitting() -> Bool {
+        confirmsLoss(of: tabs, title: String(localized: "Quit Tessera?"), action: String(localized: "Quit"))
+    }
+
+    /// Asks before a disconnect takes open transactions with it. Unsaved rows stay in
+    /// their tabs and can be saved after reconnecting.
+    func confirmsDisconnecting(_ sessions: [ConnectionSession]) -> Bool {
+        guard sessions.contains(where: { !$0.transactions.isEmpty }) else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = String(localized: "Disconnect?")
+        alert.informativeText = String(localized: "An open transaction will be rolled back.")
+        alert.addButton(withTitle: String(localized: "Disconnect")).hasDestructiveAction = true
+        alert.addButton(withTitle: String(localized: "Cancel"))
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    /// Points a tab at another connection. Its rows came from the old one, so they can
+    /// no longer be edited.
+    func rebind(_ tab: QueryTab, to session: ConnectionSession) {
+        guard tab.session !== session,
+              confirmsLoss(of: [tab], title: String(localized: "Switch this tab to another connection?"),
+                           action: String(localized: "Switch")) else { return }
+        tab.stop()
+        setAutoRefresh(tab, interval: nil)
+        tab.session?.closeConsole(for: tab.id)
+        tab.session = session
+        tab.replaceResult(nil, sql: nil, editSource: nil)
+        tab.clearBatch()
+        tab.errorMessage = nil
+        tab.notice = nil
+    }
+
     /// Closes every tab whose id is in `ids`, cancelling anything they were running.
-    private func closeTabs(_ ids: Set<UUID>) {
-        guard !ids.isEmpty else { return }
+    private func closeTabs(_ ids: Set<UUID>, confirmed: Bool = false) {
+        guard !ids.isEmpty, confirmed || confirmsClosing(ids) else { return }
         var buffers: [QueryTab.Buffers] = []
         for tab in tabs where ids.contains(tab.id) {
-            tab.task?.cancel()
+            tab.stop()
             tab.autoRefreshTask?.cancel()
+            tab.session?.closeConsole(for: tab.id)
             buffers.append(tab.takeBuffers())
         }
         tabs.removeAll { ids.contains($0.id) }
@@ -257,8 +363,9 @@ final class QueryConsoleModel {
     /// reconciles `activeTabID` (only if the active tab was among the closed ones),
     /// so closing a background pane leaves the focus where it was.
     func closePane(_ groupID: UUID) {
-        let ids = workspace.closeGroup(groupID)
-        closeTabs(Set(ids))
+        guard let group = workspace.groups.first(where: { $0.id == groupID }),
+              confirmsClosing(Set(group.tabIDs)) else { return }
+        closeTabs(Set(workspace.closeGroup(groupID)), confirmed: true)
     }
 
     /// The tab-menu "close others/left/right" now scope to the tab's own pane.
@@ -376,11 +483,6 @@ final class QueryConsoleModel {
 
     // MARK: Running queries
 
-    /// ⌘↩ target: persist pending cell edits if any, otherwise run the SQL.
-    func runOrCommit(_ tab: QueryTab) async {
-        if tab.hasEdits { await commitEdits(tab) } else { await run(tab, sqlToRun: tab.sql) }
-    }
-
     /// Which text to run given the caret position — the engine's console
     /// pipeline decides (a `;`-delimited statement for SQL, the current line
     /// for Redis).
@@ -389,75 +491,56 @@ final class QueryConsoleModel {
     }
 
     /// The engine's console strategy (scans, rewrites, run units).
-    private func pipeline(for tab: QueryTab) -> any ConsolePipeline {
-        (tab.session?.engine ?? .postgres).consolePipeline
+    func pipeline(for tab: QueryTab) -> any ConsolePipeline {
+        tab.session?.pipeline ?? DatabaseKind.postgres.consolePipeline
     }
 
-    func run(_ tab: QueryTab, sqlToRun: String? = nil, preserveSort: Bool = false,
+    /// What actually goes to the server: SQL gets bare string values auto-quoted
+    /// (`WHERE status = active` → `= 'active'`), Redis runs commands exactly as typed.
+    /// The editor text stays the user's either way; a data view's SQL is generated from
+    /// an already-quoted filter and skips this.
+    private func runnable(_ sql: String, in tab: QueryTab) -> String {
+        guard tab.kind == .console, let session = tab.session else { return sql }
+        return session.pipeline.rewriteForRun(
+            sql, completion: session.schema != nil ? session.completionEngine : nil)
+    }
+
+    func run(_ tab: QueryTab, sqlToRun asked: String, preserveSort: Bool = false,
              preserveSearch: Bool = false, partOfBatch: Bool = false) async {
         guard let session = tab.session, !tab.isRunning else { return }
         // A step must not clear the list it is part of; any other run replaces it.
         if !partOfBatch { tab.clearBatch() }
-        var sql = sqlToRun ?? tab.sql
         let clock = ContinuousClock()
         let started = clock.now
         if !preserveSort { tab.sortOrder = [] }
         tab.isRunning = true
         tab.errorMessage = nil
-        // Reconnect a dropped connection first, then run.
-        guard await ensureReady(session), let driver = session.driver else {
-            tab.errorMessage = session.errorMessage ?? String(localized: "Not connected")
-            tab.isRunning = false
-            return
-        }
-        // The engine's pre-run rewrite: SQL gets bare string values auto-quoted
-        // (`WHERE status = active` → `= 'active'`), Redis runs commands exactly
-        // as typed. The editor text stays the user's either way; a data view's
-        // SQL is generated from an already-quoted filter and skips this.
-        if tab.kind == .console {
-            sql = session.engine.consolePipeline.rewriteForRun(
-                sql, completion: session.schema != nil ? session.completionEngine : nil)
-        }
+        tab.notice = nil
+        let plan = tab.expectedPlan?.sql == asked ? tab.expectedPlan : nil
+        tab.expectedPlan = nil
+        var sql = asked
         do {
+            // Connected first: the rewrite needs the schema.
+            _ = try await driver(for: tab)
+            sql = runnable(asked, in: tab)
             // A data view honors its own "Limit" field — an explicit row count the
             // user asked for is never clipped by the global Max-rows safety cap,
             // which only bounds free-form query results.
             let cap = tab.kind == .data ? tab.pageLimit : ExportSettings.maxRows
-            var result = try await driver.execute(sql, maxRows: cap > 0 ? cap : nil)
-            // MySQL reads the column list off the first row, so a SELECT matching zero
-            // rows comes back with no columns at all — no headers, and `detectEditSource`
-            // below would wrongly see it as uneditable. Recover the shape from the
-            // introspected schema: a data view knows its table directly; a query tab's
-            // `SELECT *` is resolved from its FROM/JOIN tables. (Postgres and SQLite
-            // already report columns for empty results, so this only fills the gap.)
-            if result.columns.isEmpty, result.rows.isEmpty, result.returnsRows {
-                if tab.kind == .data,
-                   let schemaName = tab.dataSchema, let tableName = tab.dataTable,
-                   let table = session.schema?.schemas.first(where: { $0.name == schemaName })?
-                       .tables.first(where: { $0.name == tableName }) {
-                    result.columns = table.columns.map { ColumnDescriptor(name: $0.name, typeName: $0.dataType) }
-                } else if let columns = RowEditSQL.projectedColumns(sql: sql, schema: session.schema) {
-                    result.columns = columns
-                }
+            let result = try await withDriver(tab) { [sql] in
+                try await $0.execute(sql, maxRows: cap > 0 ? cap : nil)
             }
-            tab.result = result
-            // Truncation means the fetch stopped at the limit and more rows exist —
-            // the signal for "Load more" and infinite scroll.
-            tab.hasMoreRows = tab.kind == .data && result.isTruncated
-            tab.resultVersion &+= 1
-            tab.currentPlan = (tab.expectedPlan?.sql == sql) ? tab.expectedPlan : nil
-            tab.expectedPlan = nil
-            tab.showRawPlan = false
-            tab.scriptSummary = nil
-            tab.edits = [:]
-            tab.pendingDeletes = []
-            tab.pendingInserts = []
-            tab.clearEditHistory()   // snapshots index into the replaced result
-            if !preserveSearch {
-                tab.clearSearch()   // a stale ⌘F filter over the old result would
-                                    // otherwise silently block editing on the new one
-            }
-            tab.editSource = RowEditSQL.detectEditSource(sql: sql, columns: result.columns, schema: session.schema)
+            // Pointed at another connection meanwhile: these rows are not its.
+            guard tab.session === session else { tab.isRunning = false; return }
+            tab.replaceResult(result, sql: asked,
+                              editSource: RowEditSQL.detectEditSource(
+                                  sql: sql, columns: result.columns, schema: session.schema,
+                                  dialect: session.dialect),
+                              keepingSearch: preserveSearch)
+            // The statement carries the limit itself, so a full page is the only sign
+            // that more rows may follow.
+            tab.hasMoreRows = tab.kind == .data && result.rows.count >= tab.pageLimit
+            tab.currentPlan = plan
             let ms = result.elapsed.map(Self.milliseconds)
             tab.elapsedMS = ms
             recordHistory(sql: sql, session: session, rowCount: result.rows.count, elapsedMS: ms,
@@ -465,10 +548,24 @@ final class QueryConsoleModel {
                           table: tab.kind == .data ? tab.dataTable : nil)
         } catch {
             tab.errorMessage = ConnectionSession.message(for: error)
-            tab.expectedPlan = nil
         }
+        await settle(tab, after: [sql], refreshingSchema: !partOfBatch)
         tab.isRunning = false
         Self.bounceDockIfLong(started, clock: clock)
+    }
+
+    /// Catches up with what console statements did to the session: where its
+    /// transaction stands, and whether the schema tree is out of date. A change made
+    /// inside a transaction shows once that ends.
+    private func settle(_ tab: QueryTab, after statements: [String], refreshingSchema: Bool = true) async {
+        guard tab.kind == .console, let session = tab.session else { return }
+        await session.refreshTransaction(for: tab.id)
+        guard !session.engine.isKeyValue else { return }
+        let syntax = session.dialect.syntax
+        if statements.contains(where: { SQLText.changesSchema($0, syntax: syntax) }) { tab.hasChangedSchema = true }
+        guard refreshingSchema, tab.hasChangedSchema, tab.transaction == .none else { return }
+        tab.hasChangedSchema = false
+        Task { await session.refreshSchema() }
     }
 
     /// A long query that finished while the app was in the background deserves a
@@ -483,23 +580,26 @@ final class QueryConsoleModel {
     /// result; on failure reports which statement failed.
     func runScript(_ tab: QueryTab) async {
         guard let session = tab.session, !tab.isRunning else { return }
-        let statements = session.engine.consolePipeline.scriptStatements(in: tab.sql)
-        guard !statements.isEmpty else { return }
         let clock = ContinuousClock()
         let started = clock.now
+        tab.clearBatch()
         tab.isRunning = true
         tab.errorMessage = nil
-        guard await ensureReady(session), let driver = session.driver else {
-            tab.errorMessage = session.errorMessage ?? String(localized: "Not connected")
-            tab.isRunning = false
-            return
-        }
+        tab.notice = nil
+        tab.sortOrder = []
+        tab.expectedPlan = nil
+        var statements: [String] = []
         var lastResult: QueryResult?
         var executed = 0
         do {
+            // Connected first: the server's settings decide how the script splits.
+            _ = try await driver(for: tab)
+            statements = session.pipeline.scriptStatements(in: tab.sql)
             let cap = ExportSettings.maxRows
             for statement in statements {
-                lastResult = try await driver.execute(statement, maxRows: cap > 0 ? cap : nil)
+                lastResult = try await withDriver(tab) {
+                    try await $0.execute(statement, maxRows: cap > 0 ? cap : nil)
+                }
                 executed += 1
                 // History is written to disk once after the loop — a long script
                 // would otherwise re-encode the whole file per statement.
@@ -507,21 +607,22 @@ final class QueryConsoleModel {
                               rowCount: lastResult?.rows.count ?? 0, elapsedMS: nil,
                               persist: false)
             }
-            tab.result = lastResult ?? QueryResult()
-            tab.resultVersion &+= 1
-            tab.expectedPlan = nil
-            tab.currentPlan = nil
-            tab.edits = [:]; tab.pendingDeletes = []; tab.pendingInserts = []
-            tab.clearEditHistory()
-            tab.clearSearch()
-            tab.editSource = nil   // a script isn't a single editable table view
-            tab.scriptSummary = String(localized: "Executed \(executed) statements")
+            if tab.session === session {
+                // A script isn't a single editable table view.
+                tab.replaceResult(lastResult ?? QueryResult(), sql: statements.last, editSource: nil)
+                tab.currentPlan = nil
+                tab.elapsedMS = Self.milliseconds(clock.now - started)
+                tab.scriptSummary = String(localized: "Executed \(executed) statements")
+            }
         } catch {
             tab.scriptSummary = nil
-            tab.errorMessage = String(localized: "Statement \(executed + 1) of \(statements.count) failed:") + "\n"
-                + ConnectionSession.message(for: error)
+            tab.errorMessage = statements.isEmpty
+                ? ConnectionSession.message(for: error)
+                : String(localized: "Statement \(executed + 1) of \(statements.count) failed:") + "\n"
+                    + ConnectionSession.message(for: error)
         }
         if executed > 0 { persistHistory() }
+        await settle(tab, after: statements)
         tab.isRunning = false
         Self.bounceDockIfLong(started, clock: clock)
     }
@@ -536,7 +637,8 @@ final class QueryConsoleModel {
         guard tab.session != nil, !tab.isRunning else { return }
         tab.batch = steps
         tab.batchSelection = nil
-        for index in tab.batch.indices {
+        for index in steps.indices {
+            guard tab.batch.indices.contains(index) else { return }
             await run(tab, sqlToRun: tab.batch[index].sql, partOfBatch: true)
             // Closing the tab mid-batch cancels the run and takes its steps away,
             // so the indices this loop started with may no longer be there.
@@ -547,11 +649,12 @@ final class QueryConsoleModel {
                 // Stop here: the statements after this one never ran, and the list
                 // leaves them `pending` so that is visible rather than assumed.
                 tab.batch[index].errorMessage = failure
-                return
+                break
             }
             tab.batch[index].result = tab.result
             tab.batch[index].elapsedMS = tab.elapsedMS
         }
+        await settle(tab, after: [])
     }
 
     /// Puts one finished step back on the grid.
@@ -563,41 +666,57 @@ final class QueryConsoleModel {
     func showBatchStep(_ tab: QueryTab, number: Int) {
         guard let step = tab.batch.first(where: { $0.number == number }), step.didRun else { return }
         tab.batchSelection = number
-        tab.result = step.result
+        tab.replaceResult(step.result, sql: step.sql, editSource: nil)
+        tab.currentPlan = nil
         tab.elapsedMS = step.elapsedMS
         tab.errorMessage = step.errorMessage
-        tab.resultVersion &+= 1
-        tab.editSource = nil
-        tab.edits = [:]
-        tab.pendingDeletes = []
-        tab.pendingInserts = []
-        tab.clearEditHistory()
-        tab.clearSearch()
+        tab.notice = nil
     }
 
     /// Writes pending edits/deletes/inserts, then re-runs the query to show saved data.
     func commitEdits(_ tab: QueryTab) async {
-        guard let session = tab.session, tab.editSource != nil, tab.hasEdits else { return }
+        guard let session = tab.session, let source = tab.editSource, let result = tab.result,
+              tab.hasEdits, !tab.isRunning else { return }
         tab.isRunning = true
         tab.errorMessage = nil
-        guard await ensureReady(session), let driver = session.driver else {
-            tab.errorMessage = session.errorMessage ?? String(localized: "Not connected")
+        tab.notice = nil
+        var missed = 0
+        do {
+            _ = try await driver(for: tab)
+            // The connection may have been switched to another database, or edited to
+            // point elsewhere, since these rows were read.
+            guard tab.resultOrigin == session.origin else {
+                throw ConnectionUnavailable(message: String(localized: "These rows were read from a different database than the one now connected, so they can’t be saved. Discard the changes and reload."))
+            }
+            // One transaction on a single connection: either every pending change
+            // lands or none of them do.
+            let steps = RowEditSQL.steps(source: source, result: result, edits: tab.edits,
+                                         deletes: tab.pendingDeletes,
+                                         inserts: tab.pendingInserts.map(\.values), dialect: session.dialect)
+            let counts = try await withDriver(tab) { try await $0.executeTransaction(steps) }
+            for (step, count) in zip(steps, counts) {
+                if let expected = step.expectedRows, let count { missed += max(0, expected - count) }
+            }
+        } catch {
+            tab.errorMessage = ConnectionSession.message(for: error)
+            await settle(tab, after: [])
             tab.isRunning = false
             return
         }
-        do {
-            // One transaction on a single connection: either every pending change
-            // lands or none of them do.
-            try await driver.executeTransaction(pendingStatements(tab))
-            tab.edits = [:]
-            tab.pendingDeletes = []
-            tab.pendingInserts = []
-            tab.clearEditHistory()   // undo must not resurrect already-committed changes
-            tab.isRunning = false   // clear before re-running, else run()'s guard bails
-            await run(tab, sqlToRun: tab.sql, preserveSort: true)
-        } catch {
-            tab.errorMessage = ConnectionSession.message(for: error)
-            tab.isRunning = false
+        let changesCount = !tab.pendingDeletes.isEmpty || !tab.pendingInserts.isEmpty
+        tab.edits = [:]
+        tab.pendingDeletes = []
+        tab.pendingInserts = []
+        tab.clearEditHistory()   // undo must not resurrect already-committed changes
+        await settle(tab, after: [])
+        tab.isRunning = false   // clear before re-running, else run()'s guard bails
+        if tab.kind == .data {
+            await reloadData(tab, refreshCount: changesCount)
+        } else if let sql = tab.resultSQL {
+            await run(tab, sqlToRun: sql, preserveSort: true)
+        }
+        if missed > 0 {
+            tab.notice = String(localized: "Saved, but \(missed) of the changed rows no longer existed as shown: someone changed or deleted them in the meantime.")
         }
     }
 
@@ -622,7 +741,7 @@ final class QueryConsoleModel {
     func sortByColumn(_ tab: QueryTab, column: String) async {
         // Data views sort server-side whether editable or read-only windowed; a
         // free-form single-table SELECT (editable) rewrites its own ORDER BY.
-        guard tab.isEditable || tab.kind == .data, !tab.hasEdits, let session = tab.session else { return }
+        guard tab.isEditable || tab.kind == .data, !tab.hasEdits, !tab.isRunning else { return }
         // Cycle this column: absent → append ascending (next-lowest priority);
         // ascending → descending; descending → removed. Other columns keep their
         // place, so successive clicks build up a multi-column sort.
@@ -639,63 +758,44 @@ final class QueryConsoleModel {
             await reloadData(tab)   // rebuilds the generated query with the new ORDER BY
             return
         }
-        let newSQL = DataViewSQL.rewriteOrderBy(
-            tab.sql, sortOrder: tab.sortOrder.map { .init(column: $0.column, ascending: $0.ascending) },
-            dialect: session.engine.dialect)
-        tab.sql = newSQL
-        await run(tab, sqlToRun: newSQL, preserveSort: true)
+        await rerunSorted(tab)
     }
 
-    /// The UPDATE/DELETE/INSERT statements ⌘↩ would run for the tab's pending changes.
-    /// Rows with identical edits collapse into a single `… WHERE pk IN (…)`; deletes
-    /// likewise. Without a primary key the WHERE matches all selected columns.
-    func pendingStatements(_ tab: QueryTab) -> [String] {
-        guard let session = tab.session, let source = tab.editSource, let result = tab.result else { return [] }
-        return RowEditSQL.statements(source: source, result: result, edits: tab.edits,
-                                     deletes: tab.pendingDeletes,
-                                     inserts: tab.pendingInserts.map(\.values),
-                                     dialect: session.engine.dialect)
+    /// Re-runs the statement behind a console's grid with the tab's sort as its
+    /// `ORDER BY`. The editor may hold more than that statement; its text follows only
+    /// where the statement stands in it unmistakably.
+    private func rerunSorted(_ tab: QueryTab) async {
+        guard let session = tab.session, let sql = tab.resultSQL else { return }
+        let sorted = DataViewSQL.rewriteOrderBy(
+            sql, sortOrder: tab.sortOrder.map { .init(column: $0.column, ascending: $0.ascending) },
+            dialect: session.dialect)
+        if let text = SQLText.replacing(sql, with: sorted, in: tab.sql) { tab.sql = text }
+        await run(tab, sqlToRun: sorted, preserveSort: true)
     }
 
-    /// The panel's entries — the exact statements ⌘↩ will run, grouped the
-    /// same way `pendingStatements` groups them (identical change-sets share
-    /// one `WHERE pk IN (…)` UPDATE); discarding a group reverts all its rows.
+    /// The panel's entries — the exact statements ⌘↩ will run, grouped the same way
+    /// `RowEditSQL.steps` groups them (identical change-sets share one
+    /// `WHERE pk IN (…)` UPDATE); discarding a group reverts all its rows.
     func pendingChanges(_ tab: QueryTab) -> [PendingChange] {
         guard let session = tab.session, let source = tab.editSource, let result = tab.result else { return [] }
-        let dialect = session.engine.dialect
+        let dialect = session.dialect
         let table = RowEditSQL.qualifiedTable(source, dialect: dialect)
         let keyColumns = source.primaryKeys.isEmpty ? result.columns.map(\.name) : source.primaryKeys
         var items: [PendingChange] = []
 
-        /// One item when the rows collapsed into a single IN clause, else one
-        /// per row — mirroring what `whereClauses` produced.
-        func append(rows: [Int], clauses: [String], id: (String) -> String,
-                    target: ([Int]) -> PendingChange.Target, statement: (String) -> String) {
-            if clauses.count == 1, rows.count > 1 {
-                items.append(PendingChange(id: id(rows.map(String.init).joined(separator: "-")),
-                                           target: target(rows), statement: statement(clauses[0])))
-            } else {
-                for (row, clause) in zip(rows, clauses) {
-                    items.append(PendingChange(id: id(String(row)), target: target([row]),
-                                               statement: statement(clause)))
-                }
+        func append(rows: [Int], prefix: String, target: ([Int]) -> PendingChange.Target,
+                    statement: (String) -> String) {
+            for match in RowEditSQL.rowMatches(rows: rows, keyColumns: keyColumns, result: result, dialect: dialect) {
+                items.append(PendingChange(id: prefix + match.rows.map(String.init).joined(separator: "-"),
+                                           target: target(match.rows), statement: statement(match.clause)))
             }
         }
 
-        let deleteRows = tab.pendingDeletes.sorted()
-        if !deleteRows.isEmpty {
-            append(rows: deleteRows,
-                   clauses: RowEditSQL.whereClauses(rows: deleteRows, keyColumns: keyColumns,
-                                                    result: result, dialect: dialect),
-                   id: { "d\($0)" }, target: { .delete(rows: $0) },
-                   statement: { "DELETE FROM \(table) WHERE \($0);" })
-        }
+        append(rows: tab.pendingDeletes.sorted(), prefix: "d", target: { .delete(rows: $0) },
+               statement: { "DELETE FROM \(table) WHERE \($0);" })
         for group in RowEditSQL.editGroups(tab.edits, skipping: tab.pendingDeletes) {
             let setClause = RowEditSQL.updateSetClause(group.changes, result: result, dialect: dialect)
-            append(rows: group.rows,
-                   clauses: RowEditSQL.whereClauses(rows: group.rows, keyColumns: keyColumns,
-                                                    result: result, dialect: dialect),
-                   id: { "u\($0)" }, target: { .update(rows: $0) },
+            append(rows: group.rows, prefix: "u", target: { .update(rows: $0) },
                    statement: { "UPDATE \(table) SET \(setClause) WHERE \($0);" })
         }
         for insert in tab.pendingInserts {
@@ -824,77 +924,144 @@ final class QueryConsoleModel {
         diagram.selectedTable = table
     }
 
+    /// The table behind a data view, as last introspected.
+    private func dataTable(_ tab: QueryTab) -> SchemaTable? {
+        schema(for: tab)?.schemas.first { $0.name == tab.dataSchema }?
+            .tables.first { $0.name == tab.dataTable }
+    }
+
     /// The generated `SELECT *` for a data view, folding in the filter, sort, and page limit.
     private func dataSQL(_ tab: QueryTab, limit: Int? = nil, offset: Int? = nil,
-                         orderOverride: [String]? = nil, unlimited: Bool = false) -> String {
+                         unlimited: Bool = false) -> String {
         guard let session = tab.session, let schema = tab.dataSchema, let table = tab.dataTable else { return tab.sql }
         return DataViewSQL.select(
             schema: schema, table: table, filter: tab.filterWhere,
             sortOrder: tab.sortOrder.map { .init(column: $0.column, ascending: $0.ascending) },
-            limit: limit ?? tab.pageLimit, offset: offset, orderOverride: orderOverride,
-            unlimited: unlimited, dialect: session.engine.dialect)
+            limit: limit ?? tab.pageLimit, offset: offset,
+            // A whole table needs no stable paging, so it needn't be sorted for it.
+            tieBreakers: unlimited ? [] : dataTable(tab)?.primaryKeyColumns ?? [],
+            unlimited: unlimited, dialect: session.dialect)
     }
 
-    /// SQL that yields the full intended result for a streamed export: a data
-    /// view's whole table (respecting its filter/sort but no paging LIMIT), or a
-    /// free-form tab's query exactly as written.
-    func exportSQL(_ tab: QueryTab) -> String {
-        tab.kind == .data ? dataSQL(tab, unlimited: true) : tab.sql
-    }
-
-    /// Streams the tab's full result to `url` as CSV or SQL, bypassing the row cap
-    /// so nothing is buffered in memory. Returns `true` on success.
-    func streamExport(_ tab: QueryTab, format: StreamingResultExport.Format,
-                      table: String?, to url: URL) async -> Bool {
-        guard let session = tab.session else { return false }
-        guard await ensureReady(session), let driver = session.driver else {
-            tab.errorMessage = session.errorMessage ?? String(localized: "Not connected")
-            return false
+    /// The statement that reads a tab's whole result, or nil when the rows on the grid
+    /// are to be exported as they are: they are all there is, or reading them again
+    /// could change something.
+    private func exportSQL(_ tab: QueryTab, _ result: QueryResult) -> String? {
+        switch tab.kind {
+        case .data: return dataSQL(tab, unlimited: true)
+        case .console:
+            guard result.isTruncated, let sql = tab.resultSQL, !pipeline(for: tab).mayWrite(sql) else { return nil }
+            return runnable(sql, in: tab)
+        case .diagram, .redisKeys: return nil
         }
+    }
+
+    /// Writes the tab's result to `url`: the whole of it, even where the grid holds only
+    /// its beginning. Returns `true` on success.
+    func export(_ tab: QueryTab, format: ResultExport.Format, to url: URL) async -> Bool {
+        guard let session = tab.session, let result = tab.result else { return false }
+        var export: Task<String?, any Error>?
         let job = jobs?.start(title: String(localized: "Exporting \(url.lastPathComponent)"),
-                              fileURL: url,
-                              onCancel: { [weak tab] in tab?.exportTask?.cancel() })
-        // Only a data view knows how many rows are coming, and only then can the bar
-        // be a fraction rather than a spinner.
-        let expectedRows = tab.kind == .data ? tab.totalRows : nil
-        let gate = ProgressGate()
+                              fileURL: url, onCancel: { export?.cancel() })
+        let task = Task { try await writeExport(of: tab, result, on: session, format: format, to: url, job: job) }
+        export = task
         do {
-            _ = try await StreamingResultExport.export(
-                exportSQL(tab), from: driver, format: format,
-                table: table ?? "table", to: url,
-                onProgress: { [weak self] summary in
-                    // The driver streams off the main actor; the model is main-actor state.
-                    Task { @MainActor in
-                        guard let self, let job, gate.allow() else { return }
-                        self.jobs?.update(job, detail: Self.exportDetail(summary),
-                                          progress: expectedRows.map {
-                                              $0 > 0 ? Double(summary.rows) / Double($0) : 1
-                                          })
-                    }
-                },
-                // Polled inside the exporting task, so Stop cancelling that task is
-                // what this reads.
-                shouldCancel: { Task.isCancelled })
+            let remark = try await task.value
             if let job { jobs?.finish(job, state: .succeeded) }
+            if let remark { tab.notice = remark }
             return true
-        } catch is CancellationError {
-            // The user pressed Stop; the destination file was left untouched, so this
-            // is an outcome, not an error.
-            if let job { jobs?.finish(job, state: .cancelled) }
-            return false
         } catch {
+            // Stopped by the user: the destination file was left untouched, so this is
+            // an outcome, not an error.
+            if error is CancellationError || error as? DatabaseError == .cancelled {
+                if let job { jobs?.finish(job, state: .cancelled) }
+                return false
+            }
             let message = ConnectionSession.message(for: error)
             if let job { jobs?.finish(job, state: .failed(message)) }
-            tab.errorMessage = String(localized:
-                "Could not write \(url.lastPathComponent): \(message)")
+            tab.errorMessage = String(localized: "Could not write \(url.lastPathComponent): \(message)")
             return false
         }
+    }
+
+    /// Returns a remark for the user when the file holds less than the whole result.
+    private func writeExport(of tab: QueryTab, _ result: QueryResult, on session: ConnectionSession,
+                             format: ResultExport.Format, to url: URL, job: UUID?) async throws -> String? {
+        // The table generated INSERTs name, so they can be replayed elsewhere.
+        func table() -> String? {
+            let dialect = session.dialect
+            if let source = tab.editSource { return RowEditSQL.qualifiedTable(source, dialect: dialect) }
+            guard let schema = tab.dataSchema, let table = tab.dataTable else { return nil }
+            return "\(dialect.quote(schema)).\(dialect.quote(table))"
+        }
+        guard exportSQL(tab, result) != nil else {
+            // Encode and write off the main actor — a workbook over a large grid would
+            // freeze the UI.
+            let (table, dialect) = (table(), session.dialect)
+            try await Task.detached(priority: .userInitiated) {
+                try ResultExport.data(from: result, format: format, table: table, dialect: dialect)
+                    .write(to: url, options: .atomic)
+            }.value
+            return result.isTruncated
+                ? String(localized: "Exported only the \(result.rows.count) rows loaded here. The statement may change data, so it was not run again for the rest.")
+                : nil
+        }
+        // A connection of its own, so browsing goes on meanwhile — unless the rows are
+        // visible only to the console's transaction or come from its temporary table.
+        let own = try await driver(for: tab)
+        guard let sql = exportSQL(tab, result) else { throw DatabaseError.notConnected }
+        let borrowsConsole = tab.kind == .console ? await own.holdsState() : false
+        guard let shared = session.driver else { throw DatabaseError.notConnected }
+        let driver = borrowsConsole ? own : try await shared.dedicatedSession(readOnly: true)
+        do {
+            try await write(sql, from: driver, format: format, table: table(), dialect: session.dialect, to: url,
+                            expectedRows: tab.kind == .data ? tab.totalRows : nil, job: job)
+        } catch {
+            if !borrowsConsole { await driver.close() }
+            throw error
+        }
+        if !borrowsConsole { await driver.close() }
+        return nil
+    }
+
+    private func write(_ sql: String, from driver: any DatabaseDriver, format: ResultExport.Format,
+                       table: String?, dialect: any SQLDialect, to url: URL,
+                       expectedRows: Int?, job: UUID?) async throws {
+        let streamed: StreamingResultExport.Format
+        switch format {
+        case .csv: streamed = .csv
+        case .json: streamed = .json
+        case .sql: streamed = .sql
+        case .xlsx:
+            // A workbook can't be written row by row, and a sheet has a last row.
+            let result = try await driver.execute(sql, maxRows: XLSXWriter.maxRows)
+            guard !result.isTruncated else { throw XLSXWriter.TooManyRows() }
+            try await Task.detached(priority: .userInitiated) {
+                try ResultExport.data(from: result, format: .xlsx, table: table, dialect: dialect)
+                    .write(to: url, options: .atomic)
+            }.value
+            return
+        }
+        let gate = ProgressGate()
+        _ = try await StreamingResultExport.export(
+            sql, from: driver, format: streamed, table: table, dialect: dialect, to: url,
+            onProgress: { [weak self] summary in
+                // The driver streams off the main actor; the model is main-actor state.
+                Task { @MainActor in
+                    guard let self, let job, gate.allow() else { return }
+                    // Only a data view knows how many rows are coming, and only then can
+                    // the bar be a fraction rather than a spinner.
+                    self.jobs?.update(job, detail: Self.exportDetail(summary),
+                                      progress: expectedRows.map { $0 > 0 ? Double(summary.rows) / Double($0) : 1 })
+                }
+            },
+            shouldCancel: { Task.isCancelled })
     }
 
     /// "1 240 000 rows · 84 MB" — the line under an export's title.
     static func exportDetail(_ summary: StreamingResultExport.Summary) -> String {
         let bytes = ByteCountFormatter.string(fromByteCount: Int64(summary.bytes), countStyle: .file)
-        return String(localized: "^[\(summary.rows) row](inflect: true) · \(bytes)")
+        return String(localized: "\(summary.rows) rows · \(bytes)")
     }
 
     /// Lets progress through about ten times a second. Batches land every few
@@ -915,21 +1082,28 @@ final class QueryConsoleModel {
         }
     }
 
-    /// A deterministic ordering for OFFSET paging. Without one the server may return
-    /// rows in a different order per page, duplicating or skipping some. Only the
-    /// primary key qualifies — physical row ids (`ctid`/`rowid`) aren't universal
-    /// (views, and Postgres compressed/foreign tables reject `ctid`), so a keyless
-    /// table isn't windowed; it just honors its explicit row limit, buffered.
-    private func stableOrdering(for tab: QueryTab) -> [String]? {
-        if !tab.sortOrder.isEmpty { return [] }       // already ordered by the user
-        let keys = tab.editSource?.primaryKeys ?? []
-        return keys.isEmpty ? nil : keys
-    }
-
     /// Runs the data view's generated query; optionally refreshes the total count.
     func reloadData(_ tab: QueryTab, refreshCount: Bool = false, preserveSearch: Bool = false) async {
+        guard let session = tab.session, !tab.isRunning else { return }
+        // Connected first: the query is ordered by the primary key the schema names.
+        if !session.isReady {
+            tab.errorMessage = nil
+            guard await ensureReady(session) else {
+                tab.errorMessage = session.errorMessage ?? String(localized: "Not connected")
+                return
+            }
+        }
         tab.sql = dataSQL(tab)
         await run(tab, sqlToRun: tab.sql, preserveSort: true, preserveSearch: preserveSearch)
+        if tab.errorMessage != nil, session.isReady, tab.filterWhere.isEmpty {
+            // The key columns may have been renamed since the schema was read.
+            await session.refreshSchema()
+            let sql = dataSQL(tab)
+            if sql != tab.sql {
+                tab.sql = sql
+                await run(tab, sqlToRun: sql, preserveSort: true, preserveSearch: preserveSearch)
+            }
+        }
         if refreshCount { await self.refreshCount(tab) }
     }
 
@@ -949,10 +1123,18 @@ final class QueryConsoleModel {
         // whatever the editor happens to say later, mid-edit.
         var consoleSQL: String?
         if tab.kind == .console {
-            switch resolveRunTarget(tab) {
-            case .statement(let statement): consoleSQL = statement.isEmpty ? tab.sql : statement
-            case .ambiguous(let choice): consoleSQL = choice.statement
+            let statement = switch resolveRunTarget(tab) {
+            case .statement(let statement): statement
+            case .ambiguous(let choice): choice.statement
             }
+            let pipeline = pipeline(for: tab)
+            guard !statement.isEmpty, !pipeline.mayWrite(statement),
+                  pipeline.parameterNames(in: statement).isEmpty else {
+                tab.autoRefreshInterval = nil
+                tab.errorMessage = String(localized: "Auto-refresh needs the cursor in a statement that only reads data and has no parameters.")
+                return
+            }
+            consoleSQL = statement
         }
         let sql = consoleSQL
         tab.autoRefreshTask = Task { [weak self, weak tab] in
@@ -975,7 +1157,12 @@ final class QueryConsoleModel {
 
     // MARK: Redis key browser
 
-    static let redisScanPageSize = 500
+    nonisolated static let redisScanPageSize = 500
+
+    nonisolated private static func keyValue(_ driver: any DatabaseDriver) throws -> any KeyValueDriver {
+        guard let driver = driver as? any KeyValueDriver else { throw DatabaseError.notConnected }
+        return driver
+    }
 
     /// Opens (or refocuses) the key browser for a Redis session and loads the
     /// first page.
@@ -1000,14 +1187,12 @@ final class QueryConsoleModel {
         tab.isRunning = true
         tab.errorMessage = nil
         defer { tab.isRunning = false }
-        guard await ensureReady(session), let driver = session.driver as? KeyValueDriver else {
-            tab.errorMessage = session.errorMessage ?? String(localized: "Not connected")
-            return
-        }
         do {
-            tab.redisActivePattern = tab.redisPattern
-            let page = try await driver.scanPage(matching: tab.redisActivePattern, cursor: "0",
-                                                 target: Self.redisScanPageSize)
+            let pattern = tab.redisPattern
+            tab.redisActivePattern = pattern
+            let page = try await withDriver(tab) {
+                try await Self.keyValue($0).scanPage(matching: pattern, cursor: "0", target: Self.redisScanPageSize)
+            }
             tab.redisCursor = page.cursor
             tab.result = RedisGridDisplay.keyListResult(page.keys, truncated: page.cursor != "0")
             tab.hasMoreRows = page.cursor != "0"
@@ -1021,14 +1206,15 @@ final class QueryConsoleModel {
     /// Fetches and appends the next SCAN page.
     func loadMoreRedisKeys(_ tab: QueryTab) async {
         guard tab.kind == .redisKeys, tab.redisCursor != "0", !tab.isRunning,
-              let session = tab.session,
-              let driver = session.driver as? KeyValueDriver else { return }
+              tab.session != nil else { return }
         tab.isRunning = true
+        tab.errorMessage = nil
         defer { tab.isRunning = false }
         do {
-            let page = try await driver.scanPage(matching: tab.redisActivePattern,
-                                                 cursor: tab.redisCursor,
-                                                 target: Self.redisScanPageSize)
+            let (pattern, cursor) = (tab.redisActivePattern, tab.redisCursor)
+            let page = try await withDriver(tab) {
+                try await Self.keyValue($0).scanPage(matching: pattern, cursor: cursor, target: Self.redisScanPageSize)
+            }
             tab.redisCursor = page.cursor
             let appended = RedisGridDisplay.keyListResult(page.keys, truncated: false)
             tab.result?.rows += appended.rows
@@ -1065,8 +1251,7 @@ final class QueryConsoleModel {
     /// the browser page. Redis DEL is immediate — there is no pending-edit stage
     /// to revert, so the dialog is the only safety net.
     func deleteRedisKeys(_ keys: [String], in tab: QueryTab) async {
-        guard tab.kind == .redisKeys, !keys.isEmpty,
-              let driver = tab.session?.driver as? KeyValueDriver else { return }
+        guard tab.kind == .redisKeys, !keys.isEmpty else { return }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = keys.count == 1
@@ -1077,7 +1262,7 @@ final class QueryConsoleModel {
         alert.addButton(withTitle: String(localized: "Cancel"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         do {
-            _ = try await driver.deleteKeys(keys)
+            _ = try await withDriver(tab) { try await Self.keyValue($0).deleteKeys(keys) }
             await reloadRedisKeys(tab)
         } catch {
             tab.errorMessage = ConnectionSession.message(for: error)
@@ -1094,17 +1279,18 @@ final class QueryConsoleModel {
 
     /// Fetches `SELECT count(*)` for the current filter so the UI can show "N of TOTAL".
     private func refreshCount(_ tab: QueryTab) async {
-        guard let session = tab.session, let driver = session.driver,
-              let schema = tab.dataSchema, let table = tab.dataTable else { return }
-        session.touch()
-        let sql = DataViewSQL.count(schema: schema, table: table, filter: tab.filterWhere,
-                                    dialect: session.engine.dialect)
-        if let result = try? await driver.execute(sql), let text = result.rows.first?.first?.text,
-           let count = Int(text.trimmingCharacters(in: .whitespaces)) {
-            tab.totalRows = count
-        } else {
-            tab.totalRows = nil   // don't keep a stale total behind a failed/changed count
+        guard let session = tab.session, let schema = tab.dataSchema, let table = tab.dataTable else { return }
+        tab.countTask?.cancel()   // of an earlier filter
+        let sql = DataViewSQL.count(schema: schema, table: table, filter: tab.filterWhere, dialect: session.dialect)
+        let count = Task { () -> Int? in
+            let result = try? await withDriver(tab) { try await $0.execute(sql, maxRows: 1) }
+            return result?.rows.first?.first?.text.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
         }
+        tab.countTask = count
+        let total = await count.value
+        guard tab.countTask == count else { return }
+        tab.countTask = nil
+        tab.totalRows = total   // nil rather than a stale total behind a failed count
     }
 
     /// "Load more" — fetches only the next page (via OFFSET) and appends it, so
@@ -1113,36 +1299,35 @@ final class QueryConsoleModel {
     func loadMore(_ tab: QueryTab) async {
         if tab.kind == .redisKeys { return await loadMoreRedisKeys(tab) }
         guard tab.kind == .data, !tab.hasEdits, !tab.isRunning,
-              let session = tab.session, tab.result != nil else { return }
-        // Decide before claiming `isRunning`: the fallback re-runs the query, and
-        // `run` refuses to start while the tab is already marked running.
-        guard let ordering = stableOrdering(for: tab) else {
-            // No stable order to page by — grow the window and re-run instead.
+              let loaded = tab.result?.rows.count else { return }
+        // A next page fits only under rows that were cut from the same total order,
+        // which takes a primary key. Otherwise the whole window is read again, larger.
+        guard dataTable(tab)?.primaryKeyColumns.isEmpty == false, tab.resultSQL == dataSQL(tab) else {
             tab.pageLimit += QueryTab.pageSize
-            await reloadData(tab)
+            await reloadData(tab, preserveSearch: true)
             return
         }
         tab.isRunning = true
         tab.errorMessage = nil
         defer { tab.isRunning = false }
-        guard await ensureReady(session), let driver = session.driver else {
-            tab.errorMessage = session.errorMessage ?? String(localized: "Not connected")
-            return
-        }
-        let offset = tab.result?.rows.count ?? 0
-        let sql = dataSQL(tab, limit: QueryTab.pageSize, offset: offset, orderOverride: ordering)
+        let sql = dataSQL(tab, limit: QueryTab.pageSize, offset: loaded)
         do {
-            let page = try await driver.execute(sql, maxRows: QueryTab.pageSize)
-            guard !page.rows.isEmpty else { tab.hasMoreRows = false; return }
+            let page = try await withDriver(tab) { try await $0.execute(sql, maxRows: QueryTab.pageSize) }
+            guard tab.resultOrigin == tab.session?.origin,
+                  page.columns.map(\.name) == tab.result?.columns.map(\.name) else {
+                // Another database, or the table was altered meanwhile.
+                tab.hasMoreRows = false
+                return
+            }
             // Append in place: `tab.result` is the sole owner of its row buffer here,
             // so this extends it rather than copying the whole accumulated result
             // every page (which grew to O(N²) over a long infinite scroll).
             tab.result?.rows.append(contentsOf: page.rows)
-            tab.result?.isTruncated = page.isTruncated
-            tab.hasMoreRows = page.isTruncated   // a full page means more may follow
+            tab.hasMoreRows = page.rows.count >= QueryTab.pageSize   // a full page means more may follow
             tab.resultVersion &+= 1
-            tab.pageLimit = tab.result?.rows.count ?? tab.pageLimit
+            tab.pageLimit += QueryTab.pageSize
             tab.sql = dataSQL(tab)
+            tab.resultSQL = tab.sql
         } catch {
             tab.errorMessage = ConnectionSession.message(for: error)
         }
@@ -1157,13 +1342,12 @@ final class QueryConsoleModel {
 
     /// Clears the active sort and re-runs.
     func clearSort(_ tab: QueryTab) async {
-        guard !tab.sortOrder.isEmpty, let session = tab.session else { return }
+        guard !tab.sortOrder.isEmpty, !tab.hasEdits, !tab.isRunning else { return }
         tab.sortOrder = []
         if tab.kind == .data {
             await reloadData(tab)
         } else {
-            tab.sql = DataViewSQL.rewriteOrderBy(tab.sql, sortOrder: [], dialect: session.engine.dialect)
-            await run(tab, sqlToRun: tab.sql, preserveSort: true)
+            await rerunSorted(tab)
         }
     }
 
@@ -1179,10 +1363,8 @@ final class QueryConsoleModel {
     }
 
     private func autoQuotedFilter(_ clause: String, tab: QueryTab) -> String {
-        guard let schemaName = tab.dataSchema, let tableName = tab.dataTable,
-              let table = schema(for: tab)?.schemas.first(where: { $0.name == schemaName })?
-                  .tables.first(where: { $0.name == tableName }) else { return clause }
-        return SQLAutoQuote.quoted(clause, scope: SQLAutoQuote.Scope(table: table))
+        guard let table = dataTable(tab), let session = tab.session else { return clause }
+        return SQLAutoQuote.quoted(clause, scope: SQLAutoQuote.Scope(table: table), dialect: session.dialect)
     }
 
     func loadIntoActiveTab(_ sql: String) {
@@ -1241,6 +1423,25 @@ final class QueryConsoleModel {
         }
     }
 
+    /// A column as it is now: its full type, and for the engines that can only redefine a
+    /// column whole, the rest of its definition.
+    func currentColumn(for operation: DDLOperation) async throws -> DDLEditorView.CurrentColumn? {
+        guard let session = activeSession, let table = operation.table, let column = operation.column else { return nil }
+        let createTable = SchemaDDL.showCreateTable(table, schema: operation.schema, for: session.engine)
+        guard createTable != nil || session.engine == .postgres else { return nil }
+        guard await ensureReady(session), let driver = session.driver else { throw DatabaseError.notConnected }
+        let missing = DatabaseError.queryFailed(String(localized: "The column “\(column)” no longer exists. Refresh the schema."))
+        guard let createTable else {
+            let query = SchemaDDL.columnTypeQuery(column, table: table, schema: operation.schema)
+            guard let type = try await driver.execute(query).rows.first?.first?.text else { throw missing }
+            return DDLEditorView.CurrentColumn(type: type, definition: nil)
+        }
+        let created = try await driver.execute(createTable).rows.first?.last?.text ?? ""
+        guard let definition = MySQLColumnDefinition(createTable: created, column: column,
+                                                     syntax: session.dialect.syntax) else { throw missing }
+        return DDLEditorView.CurrentColumn(type: definition.type, definition: definition)
+    }
+
     /// Re-runs every open data view of one table on one connection. Tabs with unsaved
     /// edits are left alone, the same rule auto-refresh follows: the rows behind those
     /// edits may be gone, but discarding what the user typed without asking is worse
@@ -1257,12 +1458,8 @@ final class QueryConsoleModel {
         }
     }
 
-    /// Stops a running query: cancels the client task *and* asks the server to abort
-    /// it, so a heavy query doesn't keep burning resources after Stop.
-    func cancel(_ tab: QueryTab) async {
-        tab.task?.cancel()
-        await tab.session?.driver?.cancelRunningQuery()
-    }
+    /// Stops what the tab is running, on the server too.
+    func cancel(_ tab: QueryTab) { tab.stop() }
 
     /// Empties the query history (and its on-disk store) — one connection's when a
     /// profile is given, otherwise all of it.

@@ -16,13 +16,14 @@ final class SchemaOutlineNode {
     let columnInfo: SchemaColumn?
     let indexInfo: SchemaIndex?
     let isView: Bool
+    let isMaterialized: Bool
     /// Statistics estimate shown as a grey badge on table rows.
     let rowCount: Int?
     var children: [SchemaOutlineNode]
 
     init(kind: Kind, key: String, title: String, schema: String = "", table: String? = nil,
          columnInfo: SchemaColumn? = nil, indexInfo: SchemaIndex? = nil,
-         isView: Bool = false, rowCount: Int? = nil, children: [SchemaOutlineNode] = []) {
+         isView: Bool = false, isMaterialized: Bool = false, rowCount: Int? = nil, children: [SchemaOutlineNode] = []) {
         self.kind = kind
         self.key = key
         self.title = title
@@ -31,6 +32,7 @@ final class SchemaOutlineNode {
         self.columnInfo = columnInfo
         self.indexInfo = indexInfo
         self.isView = isView
+        self.isMaterialized = isMaterialized
         self.rowCount = rowCount
         self.children = children
     }
@@ -412,7 +414,7 @@ struct SchemaOutlineView: NSViewRepresentable {
                         SchemaOutlineNode(kind: .column,
                                           key: "c:\(namespace.name).\(table.name).\(column.name)",
                                           title: column.name, schema: namespace.name,
-                                          table: table.name, columnInfo: column)
+                                          table: table.name, columnInfo: column, isView: table.kind == .view)
                     }
                     if !table.indexes.isEmpty {
                         children.append(SchemaOutlineNode(
@@ -429,6 +431,7 @@ struct SchemaOutlineView: NSViewRepresentable {
                     return SchemaOutlineNode(kind: .table, key: tableKey, title: table.name,
                                              schema: namespace.name, table: table.name,
                                              isView: table.kind == .view,
+                                             isMaterialized: table.isMaterialized == true,
                                              rowCount: table.approximateRowCount,
                                              children: children)
                 }
@@ -547,7 +550,13 @@ struct SchemaOutlineView: NSViewRepresentable {
         private func applyColumnWidth() {
             guard let outlineView, let column = outlineView.tableColumns.first else { return }
             let clip = outlineView.enclosingScrollView?.contentView.bounds.width ?? outlineView.bounds.width
-            let target = cachedContentWidth > clip + 8 ? cachedContentWidth : clip
+            // The inset style pads the column on both sides within the clip view; a column
+            // as wide as the view would push the trailing estimates out of sight.
+            let rect = outlineView.rect(ofColumn: 0)
+            let padding = rect.minX + (rect.width - column.width) / 2
+            let available = clip - 2 * padding
+            let content = cachedContentWidth - padding
+            let target = content > available + 8 ? content : available
             if abs(column.width - target) > 0.5 { column.width = target }
         }
 
@@ -883,6 +892,10 @@ struct SchemaOutlineView: NSViewRepresentable {
                     add(menu, String(localized: "Open"), #selector(openTableAction), node: node)
                     add(menu, String(localized: "Show in Diagram"), #selector(showInDiagramAction), node: node)
                     menu.addItem(.separator())
+                    if node.isView {
+                        add(menu, String(localized: "Drop View…"), #selector(dropTableAction), node: node)
+                        return menu
+                    }
                     add(menu, String(localized: "Add Column…"), #selector(addColumnAction), node: node)
                     add(menu, String(localized: "Create Index…"), #selector(createIndexAction), node: node)
                     add(menu, String(localized: "Rename Table…"), #selector(renameTableAction), node: node)
@@ -896,6 +909,7 @@ struct SchemaOutlineView: NSViewRepresentable {
                 }
 
             case .column:
+                if node.isView { return nil }   // its definition is the view's query
                 add(menu, String(localized: "Rename Column…"), #selector(renameColumnAction), node: node)
                 if supports(.changeColumnType) {
                     add(menu, String(localized: "Change Type…"), #selector(changeTypeAction), node: node)
@@ -996,8 +1010,12 @@ struct SchemaOutlineView: NSViewRepresentable {
         }
         @objc private func dropTableAction(_ sender: NSMenuItem) {
             if let node = node(from: sender), let table = node.table {
-                onDDL(.dropTable(schema: node.schema, table: table))
+                onDDL(dropOperation(node, table: table))
             }
+        }
+        private func dropOperation(_ node: SchemaOutlineNode, table: String) -> DDLOperation {
+            node.isView ? .dropView(schema: node.schema, view: table, isMaterialized: node.isMaterialized)
+                        : .dropTable(schema: node.schema, table: table)
         }
 
         /// ⌫ — opens the Drop sheet for the single selected table, column or
@@ -1009,9 +1027,9 @@ struct SchemaOutlineView: NSViewRepresentable {
             guard nodes.count == 1, let node = nodes.first, let table = node.table else { return }
             switch node.kind {
             case .table:
-                onDDL(.dropTable(schema: node.schema, table: table))
+                onDDL(dropOperation(node, table: table))
             case .column:
-                if let column = node.columnInfo {
+                if let column = node.columnInfo, !node.isView {
                     onDDL(.dropColumn(schema: node.schema, table: table, column: column.name))
                 }
             case .index:
@@ -1036,7 +1054,7 @@ struct SchemaOutlineView: NSViewRepresentable {
         @objc private func toggleNullabilityAction(_ sender: NSMenuItem) {
             if let node = node(from: sender), let table = node.table, let column = node.columnInfo {
                 onDDL(.setNullability(schema: node.schema, table: table, column: column.name,
-                                      type: column.dataType, makeNullable: !column.isNullable))
+                                      makeNullable: !column.isNullable))
             }
         }
         @objc private func dropColumnAction(_ sender: NSMenuItem) {

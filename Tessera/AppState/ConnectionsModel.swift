@@ -46,6 +46,11 @@ final class ConnectionsModel {
     @ObservationIgnored private lazy var visibilityWriter =
         SnapshotWriter { [visibilityURL] in try? $0.write(to: visibilityURL, options: [.atomic]) }
     private let secretsStore: ProfileSecretsStore
+    /// The Keychain can stop to ask the user, and waits as long as they take — never on
+    /// the main thread. One queue, so a read sees every write requested before it.
+    private let secretsQueue = DispatchQueue(label: "io.github.tedyno.tessera.secrets", qos: .userInitiated)
+    /// Set when a password could not be stored or read; shown once and dismissed.
+    var secretsFailure: String?
     private let visibilityURL: URL
 
     init() {
@@ -54,7 +59,14 @@ final class ConnectionsModel {
             fileURL: (try? ProfileStore.defaultURL()) ?? dir.appendingPathComponent("tessera-profiles.json"))
         self.organizerStore = OrganizerStore(
             fileURL: (try? OrganizerStore.defaultURL()) ?? dir.appendingPathComponent("tessera-organizer.json"))
+        #if DEBUG
+        // Every rebuild is signed afresh and would ask for the login password again:
+        // `--args -tessera.debug.inMemorySecrets YES` leaves the Keychain alone.
+        let inMemory = UserDefaults.standard.bool(forKey: "tessera.debug.inMemorySecrets")
+        self.secretsStore = inMemory ? ProfileSecretsStore(keychain: InMemorySecretStorage()) : ProfileSecretsStore()
+        #else
         self.secretsStore = ProfileSecretsStore()
+        #endif
         self.visibilityURL = (try? OrganizerStore.defaultURL())?
             .deletingLastPathComponent().appendingPathComponent("schema-visibility.json")
             ?? dir.appendingPathComponent("tessera-schema-visibility.json")
@@ -71,7 +83,7 @@ final class ConnectionsModel {
     func purgeOrphanSecrets() {
         let store = secretsStore
         let accounts = Set(profiles.map(\.keychainAccount))
-        Task.detached(priority: .utility) { store.purgeOrphans(keeping: accounts) }
+        secretsQueue.async { store.purgeOrphans(keeping: accounts) }
     }
 
     // MARK: Schema visibility
@@ -191,7 +203,7 @@ final class ConnectionsModel {
         let profile = ConnectionProfile(
             name: "Local (Docker)", kind: .postgres, host: "127.0.0.1", port: 5432,
             database: "shop", username: "tessera", tlsMode: .disable)
-        try? secretsStore.save(for: profile, secrets: Secrets(databasePassword: "tessera"))
+        store(Secrets(databasePassword: "tessera"), for: profile)
         profiles = [profile]
         saveProfiles()
     }
@@ -202,18 +214,52 @@ final class ConnectionsModel {
 
     func profileID(forNode nodeID: UUID) -> UUID? { organizer.profileID(forNode: nodeID) }
 
-    func secrets(for profile: ConnectionProfile) -> Secrets {
-        (try? secretsStore.load(for: profile)) ?? Secrets()
+    /// Runs `work` on the secrets queue without holding up the caller's thread.
+    private func withSecrets<T: Sendable>(_ work: @escaping @Sendable (ProfileSecretsStore) throws -> T) async throws -> T {
+        let store = secretsStore
+        return try await withCheckedThrowingContinuation { continuation in
+            secretsQueue.async { continuation.resume(with: Result { try work(store) }) }
+        }
     }
 
-    /// Loads secrets, propagating a Keychain *denial* (so the UI can prompt a retry)
-    /// while treating a missing/other error as simply no stored secret.
-    func loadSecrets(for profile: ConnectionProfile) throws -> Secrets {
-        do {
-            return try secretsStore.load(for: profile)
-        } catch let error as KeychainError {
-            if case .accessDenied = error { throw error }
-            return Secrets()
+    /// The stored secrets; none stored is not an error, an unreadable Keychain is — taking
+    /// one for the other would end with an empty password saved over the real one.
+    func secrets(for profile: ConnectionProfile) async throws -> Secrets {
+        try await withSecrets { try $0.load(for: profile) }
+    }
+
+    /// Stores what the user entered. The connection is usable meanwhile: whoever needs
+    /// the password queues up behind this.
+    private func store(_ secrets: Secrets, for profile: ConnectionProfile) {
+        Task {
+            do { try await withSecrets { try $0.save(for: profile, secrets: secrets) } } catch {
+                secretsFailure = String(localized: """
+                    The password of “\(profile.name)” couldn't be saved to the Keychain.
+
+                    \(Self.keychainMessage(for: error))
+                    """)
+            }
+        }
+    }
+
+    private func discardSecrets(of profile: ConnectionProfile) {
+        let store = secretsStore
+        // One that fails is swept up at the next launch.
+        secretsQueue.async { try? store.deleteAll(for: profile) }
+    }
+
+    /// Forgets the password, for a connection about to point at another server.
+    func forgetSecrets(of profile: ConnectionProfile) async throws {
+        try await withSecrets { try $0.deleteAll(for: profile) }
+    }
+
+    /// What went wrong with the Keychain, in the user's language.
+    static func keychainMessage(for error: Error) -> String {
+        switch error as? KeychainError {
+        case .accessDenied: String(localized: "Keychain access was denied. Try again to allow it.")
+        case .unreadable: String(localized: "The stored passwords are damaged or were written by a newer Tessera. They were left as they are.")
+        case .unexpectedStatus(let status): String(localized: "The Keychain reported error \(String(status)).")
+        case nil: error.localizedDescription
         }
     }
 
@@ -254,8 +300,7 @@ final class ConnectionsModel {
     /// Adds a connection and returns the new tree node's id.
     @discardableResult
     func addConnection(_ profile: ConnectionProfile, secrets: Secrets, into parentID: UUID? = nil) -> UUID {
-        try? secretsStore.save(for: profile, secrets: secrets)
-        profiles.append(profile)
+        store(secrets, for: profile)
         saveProfiles()
         let ref = ConnectionRef(profileID: profile.id)
         let node = OrganizerNode.connection(.init(id: ref.id, profileID: profile.id))
@@ -309,7 +354,7 @@ final class ConnectionsModel {
         var removed: [UUID] = []
         for profileID in Set(profileIDs) where organizer.refs(toProfile: profileID).isEmpty {
             if let profile = profile(id: profileID) {
-                try? secretsStore.deleteAll(for: profile)
+                discardSecrets(of: profile)
             }
             profiles.removeAll { $0.id == profileID }
             removed.append(profileID)
@@ -328,6 +373,9 @@ final class ConnectionsModel {
     /// parameters) so live state derived from it — session name/color shown in
     /// tabs and the status bar — can follow without a reconnect.
     var onProfileChanged: (ConnectionProfile) -> Void = { _ in }
+
+    /// Fired after that when the profile now leads somewhere else, or there another way.
+    var onTargetChanged: (ConnectionProfile) -> Void = { _ in }
 
     /// Deletes a container, either taking its contents with it or keeping them by
     /// moving them up a level (into another workspace, for a workspace).
@@ -458,9 +506,11 @@ final class ConnectionsModel {
         for profile in changed { onProfileChanged(profile) }
     }
 
-    /// Updates an existing profile in place (parameters + secrets).
-    func updateConnection(_ profile: ConnectionProfile, secrets: Secrets) {
-        try? secretsStore.save(for: profile, secrets: secrets)
+    /// Updates an existing profile in place. `secrets` replace the stored ones; nil
+    /// leaves those alone.
+    func updateConnection(_ profile: ConnectionProfile, secrets: Secrets?) {
+        if let secrets { store(secrets, for: profile) }
+        let previous = self.profile(id: profile.id)
         if let index = profiles.firstIndex(where: { $0.id == profile.id }) {
             profiles[index] = profile
         } else {
@@ -468,6 +518,7 @@ final class ConnectionsModel {
         }
         saveProfiles()
         onProfileChanged(profile)
+        if let previous, !previous.opensLike(profile) { onTargetChanged(profile) }
     }
 
     func path(forProfile profileID: UUID) -> [String] {
@@ -479,9 +530,9 @@ final class ConnectionsModel {
     /// Every connection with its passwords, for an encrypted export. Throws when the
     /// user denies Keychain access — an export silently missing its passwords would
     /// only be discovered on the other Mac.
-    func makeBundle() throws -> ConnectionBundle {
+    func makeBundle() async throws -> ConnectionBundle {
         var secrets: [UUID: Secrets] = [:]
-        for profile in profiles { secrets[profile.id] = try loadSecrets(for: profile) }
+        for profile in profiles { secrets[profile.id] = try await self.secrets(for: profile) }
         return ConnectionBundle(organizer: organizer, profiles: profiles, secrets: secrets)
     }
 
@@ -493,12 +544,15 @@ final class ConnectionsModel {
     /// Adds the bundle's new connections. Planned afresh against the current state,
     /// so anything added since the preview is still never duplicated or overwritten.
     @discardableResult
-    func importBundle(_ bundle: ConnectionBundle) throws -> ConnectionImportPlan {
-        let plan = importPlan(for: bundle)
+    func importBundle(_ bundle: ConnectionBundle) async throws -> ConnectionImportPlan {
+        var plan = importPlan(for: bundle)
         guard !plan.added.isEmpty else { return plan }
         // Secrets first: a connection that lands without its password is the one
         // failure the user wouldn't notice until connecting.
-        try secretsStore.save(plan.added)
+        let added = plan.added
+        try await withSecrets { try $0.save(added) }
+        // The Keychain may have kept us waiting; the tree can be a different one by now.
+        plan = importPlan(for: bundle)
         profiles.append(contentsOf: plan.added.map(\.profile))
         saveProfiles()
         organizer = plan.organizer
@@ -523,7 +577,7 @@ final class ConnectionsModel {
         // An import can bring the same connection (same id, same Keychain entry)
         // back while it sits in the trash; its password is live again by then.
         guard self.profile(id: profile.id) == nil else { return }
-        try? secretsStore.deleteAll(for: profile)
+        discardSecrets(of: profile)
     }
 
     /// Puts a removed profile back where it was, reusing the Keychain entry that was

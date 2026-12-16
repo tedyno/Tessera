@@ -4,6 +4,7 @@ import DBKit
 /// A floating, non-activating list of completion suggestions. It only displays —
 /// it never edits the text. The text view drives selection (arrow keys) and commits
 /// (Tab/Return); this popup just shows candidates and reports clicks.
+@MainActor
 final class CompletionPopup: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     private var panel: NSPanel?
     private var tableView: NSTableView?

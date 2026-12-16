@@ -389,6 +389,24 @@
               }
             }
           }
+        },
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld char"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld chars"
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -418,6 +436,24 @@
               }
             }
           }
+        },
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld column"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld columns"
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -443,6 +479,24 @@
                 "stringUnit": {
                   "state": "translated",
                   "value": "Uvnitř je %lld připojení."
+                }
+              }
+            }
+          }
+        },
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld connection inside."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld connections inside."
                 }
               }
             }
@@ -517,6 +571,24 @@
                 "stringUnit": {
                   "state": "translated",
                   "value": "%lld řádků"
+                }
+              }
+            }
+          }
+        },
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld row"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld rows"
                 }
               }
             }
@@ -2553,17 +2625,6 @@
         }
       }
     },
-    "Keychain access was denied. Click Connect again to allow it.": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Přístup ke Klíčence byl odmítnut. Klikněte znovu na Připojit a povolte jej."
-          }
-        }
-      }
-    },
     "Language": {
       "extractionState": "manual",
       "localizations": {
@@ -2967,17 +3028,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Žádné odpovídající příkazy"
-          }
-        }
-      }
-    },
-    "No password stored — Tessera will ask on first connect.": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Heslo není uložené — Tessera si o něj řekne při prvním připojení."
           }
         }
       }
@@ -4231,17 +4281,6 @@
         }
       }
     },
-    "The target changed, so the stored password was discarded; Tessera will ask for it on the next connect.": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Změnil se cíl připojení, takže uložené heslo bylo zahozeno; Tessera si o něj řekne při dalším připojení."
-          }
-        }
-      }
-    },
     "This cannot be undone.": {
       "extractionState": "manual",
       "localizations": {
@@ -4546,17 +4585,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Přesto zapsat"
-          }
-        }
-      }
-    },
-    "You marked this connection read-only. Save the edited rows to the database?": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Označili jste toto připojení jen pro čtení. Uložit upravené řádky do databáze?"
           }
         }
       }
@@ -5070,6 +5098,24 @@
                 "stringUnit": {
                   "state": "translated",
                   "value": "%lld dalších sloupců"
+                }
+              }
+            }
+          }
+        },
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld more column"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld more columns"
                 }
               }
             }
@@ -6205,35 +6251,6 @@
         }
       }
     },
-    "^[%lld row](inflect: true) · %@": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "variations": {
-            "plural": {
-              "few": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%lld řádky · %@"
-                }
-              },
-              "one": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%lld řádek · %@"
-                }
-              },
-              "other": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%lld řádků · %@"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "Show in Finder": {
       "extractionState": "manual",
       "localizations": {
@@ -6990,6 +7007,796 @@
           "stringUnit": {
             "state": "translated",
             "value": "Nesprávné heslo."
+          }
+        }
+      }
+    },
+    "%@ wants to export from “%@”": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ chce exportovat z „%@“"
+          }
+        }
+      }
+    },
+    "%@ wants to export “%@”": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ chce exportovat „%@“"
+          }
+        }
+      }
+    },
+    "%@ wants to import into “%@”": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ chce importovat do „%@“"
+          }
+        }
+      }
+    },
+    "%@ wants to modify “%@”": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ chce měnit data v „%@“"
+          }
+        }
+      }
+    },
+    "A statement failed, so the server refuses everything until you run ROLLBACK.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Příkaz selhal, takže server vše odmítá, dokud nespustíte ROLLBACK."
+          }
+        }
+      }
+    },
+    "ALTER … DROP — permanently removes the column or partition and its data.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ALTER … DROP — trvale odstraní sloupec nebo partition i s daty."
+          }
+        }
+      }
+    },
+    "Add Column": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Přidat sloupec"
+          }
+        }
+      }
+    },
+    "Rename Column": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Přejmenovat sloupec"
+          }
+        }
+      }
+    },
+    "Change Column Type": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Změnit typ sloupce"
+          }
+        }
+      }
+    },
+    "Create Index": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vytvořit index"
+          }
+        }
+      }
+    },
+    "Create Table": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vytvořit tabulku"
+          }
+        }
+      }
+    },
+    "Drop Column": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Odstranit sloupec"
+          }
+        }
+      }
+    },
+    "Drop Index": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Odstranit index"
+          }
+        }
+      }
+    },
+    "Drop Table": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Odstranit tabulku"
+          }
+        }
+      }
+    },
+    "Drop View": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Odstranit pohled"
+          }
+        }
+      }
+    },
+    "Drop View…": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Odstranit pohled…"
+          }
+        }
+      }
+    },
+    "Rename Table": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Přejmenovat tabulku"
+          }
+        }
+      }
+    },
+    "Truncate": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vyprázdnit"
+          }
+        }
+      }
+    },
+    "Truncate Table": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vyprázdnit tabulku"
+          }
+        }
+      }
+    },
+    "An open transaction will be rolled back.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Otevřená transakce se vrátí zpět."
+          }
+        }
+      }
+    },
+    "Auto-refresh needs the cursor in a statement that only reads data and has no parameters.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatické obnovování funguje, jen když je kurzor v příkazu, který pouze čte data a nemá parametry."
+          }
+        }
+      }
+    },
+    "Cancelled": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zrušeno"
+          }
+        }
+      }
+    },
+    "Choose Private Key": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vyberte soukromý klíč"
+          }
+        }
+      }
+    },
+    "Close these tabs?": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zavřít tyto taby?"
+          }
+        }
+      }
+    },
+    "Close this tab?": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zavřít tento tab?"
+          }
+        }
+      }
+    },
+    "Connection failed: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Připojení se nezdařilo: %@"
+          }
+        }
+      }
+    },
+    "Could not listen on port %@: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Na portu %@ nelze naslouchat: %@"
+          }
+        }
+      }
+    },
+    "DELETE without WHERE — removes every row in the table.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DELETE bez WHERE — smaže všechny řádky v tabulce."
+          }
+        }
+      }
+    },
+    "DROP — permanently removes the object and its data.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DROP — trvale odstraní objekt i s daty."
+          }
+        }
+      }
+    },
+    "Disconnect?": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Odpojit?"
+          }
+        }
+      }
+    },
+    "Dump %@ into your export folder.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uložit dump (%@) do vaší složky pro exporty."
+          }
+        }
+      }
+    },
+    "Dump the whole database into your export folder.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uložit dump celé databáze do vaší složky pro exporty."
+          }
+        }
+      }
+    },
+    "FLUSH — removes every key in the database.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "FLUSH — smaže všechny klíče v databázi."
+          }
+        }
+      }
+    },
+    "Nobody else sees this console’s changes until you run COMMIT. ROLLBACK undoes them.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Změny z této konzole nikdo jiný neuvidí, dokud nespustíte COMMIT. ROLLBACK je vrátí zpět."
+          }
+        }
+      }
+    },
+    "Nothing was saved. A change would have touched %lld rows instead of %lld, because the table has rows that can’t be told apart.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nic se neuložilo. Tabulka obsahuje řádky, které nelze rozlišit, takže počet změněných řádků by byl %lld místo %lld."
+          }
+        }
+      }
+    },
+    "Quit Tessera?": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ukončit Tesseru?"
+          }
+        }
+      }
+    },
+    "Restore %@. This writes to the database and can overwrite data.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Obnovit ze souboru %@. Zapisuje do databáze a může přepsat data."
+          }
+        }
+      }
+    },
+    "Row changes that were not saved will be lost.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Neuložené změny řádků se ztratí."
+          }
+        }
+      }
+    },
+    "Save the result of this query as %@ in your export folder:": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uložit výsledek tohoto dotazu jako %@ do vaší složky pro exporty:"
+          }
+        }
+      }
+    },
+    "Switch": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Přepnout"
+          }
+        }
+      }
+    },
+    "Switch this tab to another connection?": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Přepnout tento tab na jiné připojení?"
+          }
+        }
+      }
+    },
+    "TRUNCATE — empties the table.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TRUNCATE — vyprázdní tabulku."
+          }
+        }
+      }
+    },
+    "The column “%@” no longer exists. Refresh the schema.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sloupec „%@“ už neexistuje. Obnovte schéma."
+          }
+        }
+      }
+    },
+    "The connection was lost, and with it this console’s open transaction or settings (temporary tables, SET). Uncommitted changes were rolled back. Run again to continue on a new connection.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Spojení se přerušilo a s ním zanikla otevřená transakce nebo nastavení této konzole (dočasné tabulky, SET). Nepotvrzené změny se vrátily zpět. Dalším spuštěním budete pokračovat na novém spojení."
+          }
+        }
+      }
+    },
+    "The file can’t be read or is not a SQLite database.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Soubor nelze přečíst nebo to není databáze SQLite."
+          }
+        }
+      }
+    },
+    "These rows were read from a different database than the one now connected, so they can’t be saved. Discard the changes and reload.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tyto řádky pocházejí z jiné databáze, než ke které jste teď připojeni, takže je nelze uložit. Zahoďte změny a načtěte data znovu."
+          }
+        }
+      }
+    },
+    "Transaction failed": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transakce selhala"
+          }
+        }
+      }
+    },
+    "Transaction open": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Otevřená transakce"
+          }
+        }
+      }
+    },
+    "UPDATE without WHERE — rewrites every row in the table.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UPDATE bez WHERE — přepíše všechny řádky v tabulce."
+          }
+        }
+      }
+    },
+    "Unsupported: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nepodporováno: %@"
+          }
+        }
+      }
+    },
+    "You marked this connection read-only.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Označili jste toto připojení jen pro čtení."
+          }
+        }
+      }
+    },
+    "You marked this connection read-only. Write to its database anyway?": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Označili jste toto připojení jen pro čtení. Přesto zapsat do databáze?"
+          }
+        }
+      }
+    },
+    "%lld rows · %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "variations": {
+            "plural": {
+              "few": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld řádky · %@"
+                }
+              },
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld řádek · %@"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld řádků · %@"
+                }
+              }
+            }
+          }
+        },
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld row · %@"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld rows · %@"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Exported only the %lld rows loaded here. The statement may change data, so it was not run again for the rest.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "variations": {
+            "plural": {
+              "few": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Exportovaly se jen %lld načtené řádky. Příkaz může měnit data, proto se kvůli zbytku znovu nespustil."
+                }
+              },
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Exportoval se jen %lld načtený řádek. Příkaz může měnit data, proto se kvůli zbytku znovu nespustil."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Exportovalo se jen %lld načtených řádků. Příkaz může měnit data, proto se kvůli zbytku znovu nespustil."
+                }
+              }
+            }
+          }
+        },
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Exported only the %lld row loaded here. The statement may change data, so it was not run again for the rest."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Exported only the %lld rows loaded here. The statement may change data, so it was not run again for the rest."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Saved, but %lld of the changed rows no longer existed as shown: someone changed or deleted them in the meantime.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "variations": {
+            "plural": {
+              "few": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Uloženo, ale %lld ze změněných řádků už neexistovaly v zobrazené podobě: někdo je mezitím změnil nebo smazal."
+                }
+              },
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Uloženo, ale %lld ze změněných řádků už neexistoval v zobrazené podobě: někdo ho mezitím změnil nebo smazal."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Uloženo, ale %lld ze změněných řádků už neexistovalo v zobrazené podobě: někdo je mezitím změnil nebo smazal."
+                }
+              }
+            }
+          }
+        },
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Saved, but %lld of the changed rows no longer existed as shown: someone changed or deleted it in the meantime."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Saved, but %lld of the changed rows no longer existed as shown: someone changed or deleted them in the meantime."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Keychain": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Klíčenka"
+          }
+        }
+      }
+    },
+    "Keychain access was denied. Try again to allow it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Přístup ke Klíčence byl odmítnut. Zkuste to znovu a povolte ho."
+          }
+        }
+      }
+    },
+    "The stored passwords are damaged or were written by a newer Tessera. They were left as they are.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uložená hesla jsou poškozená nebo je zapsala novější Tessera. Zůstala beze změny."
+          }
+        }
+      }
+    },
+    "The Keychain reported error %@.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Klíčenka ohlásila chybu %@."
+          }
+        }
+      }
+    },
+    "The password of “%@” couldn't be saved to the Keychain.\n\n%@": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Heslo připojení „%@“ se nepodařilo uložit do Klíčenky.\n\n%@"
+          }
+        }
+      }
+    },
+    "No password stored — the user can add one in Tessera under Edit Connection.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Heslo není uložené — uživatel ho může doplnit v Tesseře v úpravě připojení."
+          }
+        }
+      }
+    },
+    "The target changed, so the stored password and MCP access were dropped; the user can set both again in Tessera.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cíl se změnil, takže uložené heslo i přístup přes MCP se zrušily; uživatel může obojí v Tesseře znovu nastavit."
           }
         }
       }

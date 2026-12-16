@@ -4,11 +4,17 @@ import DBKit
 import UniformTypeIdentifiers
 
 /// What the user asked to export. Empty lists mean the whole database.
-struct ExportTarget: Identifiable {
-    let id = UUID()
+struct ExportTarget {
     let profileID: UUID
     var schemas: [String] = []
     var tables: [String] = []
+}
+
+/// An export or import sheet with what it was resolved to; nil where there is nothing to
+/// dump with (SQLite, Redis).
+struct DumpSheet: Identifiable {
+    let id = UUID()
+    let context: ExportContext?
 }
 
 /// Connection details resolved for the dump, from the live session when available.

@@ -6,13 +6,14 @@ enum DDLOperation: Identifiable {
     case addColumn(schema: String?, table: String)
     case renameColumn(schema: String?, table: String, column: String)
     case changeColumnType(schema: String?, table: String, column: String, currentType: String)
-    case setNullability(schema: String?, table: String, column: String, type: String, makeNullable: Bool)
+    case setNullability(schema: String?, table: String, column: String, makeNullable: Bool)
     case dropColumn(schema: String?, table: String, column: String)
     case createIndex(schema: String?, table: String, columns: [String])
     case dropIndex(schema: String?, table: String, index: String)
     case createTable(schema: String?)
     case renameTable(schema: String?, table: String)
     case dropTable(schema: String?, table: String)
+    case dropView(schema: String?, view: String, isMaterialized: Bool)
     case truncateTable(schema: String?, table: String)
 
     var id: String { title + (table ?? "") + (column ?? "") }
@@ -20,8 +21,9 @@ enum DDLOperation: Identifiable {
     var table: String? {
         switch self {
         case .addColumn(_, let t), .renameColumn(_, let t, _), .changeColumnType(_, let t, _, _),
-             .setNullability(_, let t, _, _, _), .dropColumn(_, let t, _), .createIndex(_, let t, _),
-             .dropIndex(_, let t, _), .renameTable(_, let t), .dropTable(_, let t), .truncateTable(_, let t):
+             .setNullability(_, let t, _, _), .dropColumn(_, let t, _), .createIndex(_, let t, _),
+             .dropIndex(_, let t, _), .renameTable(_, let t), .dropTable(_, let t), .dropView(_, let t, _),
+             .truncateTable(_, let t):
             t
         case .createTable: nil
         }
@@ -30,7 +32,7 @@ enum DDLOperation: Identifiable {
     var column: String? {
         switch self {
         case .renameColumn(_, _, let c), .changeColumnType(_, _, let c, _),
-             .setNullability(_, _, let c, _, _), .dropColumn(_, _, let c): c
+             .setNullability(_, _, let c, _), .dropColumn(_, _, let c): c
         case .dropIndex(_, _, let index): index
         default: nil
         }
@@ -39,40 +41,61 @@ enum DDLOperation: Identifiable {
     var schema: String? {
         switch self {
         case .addColumn(let s, _), .renameColumn(let s, _, _), .changeColumnType(let s, _, _, _),
-             .setNullability(let s, _, _, _, _), .dropColumn(let s, _, _), .createIndex(let s, _, _),
+             .setNullability(let s, _, _, _), .dropColumn(let s, _, _), .createIndex(let s, _, _),
              .dropIndex(let s, _, _), .createTable(let s), .renameTable(let s, _),
-             .dropTable(let s, _), .truncateTable(let s, _):
+             .dropTable(let s, _), .dropView(let s, _, _), .truncateTable(let s, _):
             s
         }
     }
 
     var title: String {
         switch self {
-        case .addColumn: "Add Column"
-        case .renameColumn: "Rename Column"
-        case .changeColumnType: "Change Column Type"
-        case .setNullability(_, _, _, _, let makeNullable): makeNullable ? "Allow NULL" : "Require NOT NULL"
-        case .dropColumn: "Drop Column"
-        case .createIndex: "Create Index"
-        case .dropIndex: "Drop Index"
-        case .createTable: "Create Table"
-        case .renameTable: "Rename Table"
-        case .dropTable: "Drop Table"
-        case .truncateTable: "Truncate Table"
+        case .addColumn: String(localized: "Add Column")
+        case .renameColumn: String(localized: "Rename Column")
+        case .changeColumnType: String(localized: "Change Column Type")
+        case .setNullability(_, _, _, let makeNullable):
+            makeNullable ? String(localized: "Allow NULL") : String(localized: "Require NOT NULL")
+        case .dropColumn: String(localized: "Drop Column")
+        case .createIndex: String(localized: "Create Index")
+        case .dropIndex: String(localized: "Drop Index")
+        case .createTable: String(localized: "Create Table")
+        case .renameTable: String(localized: "Rename Table")
+        case .dropTable: String(localized: "Drop Table")
+        case .dropView: String(localized: "Drop View")
+        case .truncateTable: String(localized: "Truncate Table")
         }
     }
 
     /// True when the table itself is gone afterwards, so its open grids have nothing
     /// left to reload.
     var removesTable: Bool {
-        if case .dropTable = self { true } else { false }
+        switch self {
+        case .dropTable, .dropView: true
+        default: false
+        }
+    }
+
+    var confirmLabel: LocalizedStringKey {
+        switch self {
+        case .truncateTable: "Truncate"
+        case .dropTable, .dropView, .dropColumn, .dropIndex: "Drop"
+        default: "Apply"
+        }
+    }
+
+    /// Whether this depends on what the column is now.
+    var changesColumn: Bool {
+        switch self {
+        case .changeColumnType, .setNullability: true
+        default: false
+        }
     }
 
     /// What the sheet says while the statement runs.
     var progressTitle: LocalizedStringKey {
         switch self {
         case .truncateTable: "Truncating…"
-        case .dropTable, .dropColumn, .dropIndex: "Dropping…"
+        case .dropTable, .dropView, .dropColumn, .dropIndex: "Dropping…"
         default: "Applying…"
         }
     }
@@ -80,7 +103,7 @@ enum DDLOperation: Identifiable {
     /// Destructive operations get a red confirm button and a warning.
     var isDestructive: Bool {
         switch self {
-        case .dropColumn, .dropIndex, .dropTable, .truncateTable: true
+        case .dropColumn, .dropIndex, .dropTable, .dropView, .truncateTable: true
         default: false
         }
     }
@@ -91,6 +114,15 @@ enum DDLOperation: Identifiable {
 struct DDLEditorView: View {
     let operation: DDLOperation
     let engine: DatabaseKind
+    /// The connection is marked read-only, which the sheet points out.
+    var isReadOnly = false
+    /// The column about to change, as the server has it.
+    struct CurrentColumn {
+        let type: String
+        /// Set for the engines whose change has to repeat it.
+        let definition: MySQLColumnDefinition?
+    }
+    var loadColumn: () async throws -> CurrentColumn? = { nil }
     var onRun: (String) async -> String?     // returns an error message, nil on success
     var onClose: () -> Void
 
@@ -101,10 +133,13 @@ struct DDLEditorView: View {
     @State private var unique = false
     @State private var columnsText = ""
     @State private var newColumns: [SchemaDDL.ColumnSpec] = [
-        SchemaDDL.ColumnSpec(name: "id", dataType: "serial", isNullable: false),
+        SchemaDDL.ColumnSpec(name: "id", dataType: "", isNullable: false),
     ]
+    @State private var definition: MySQLColumnDefinition?
+    @State private var task: Task<Void, Never>?
     @State private var primaryKey = "id"
     @State private var running = false
+    @State private var isLoadingColumn = false
     @State private var errorMessage: String?
 
     var body: some View {
@@ -130,6 +165,10 @@ struct DDLEditorView: View {
                 .background(.quaternary.opacity(0.4))
             }
 
+            if isReadOnly {
+                Label("You marked this connection read-only.", systemImage: "lock.fill")
+                    .font(.caption).foregroundStyle(.orange)
+            }
             if operation.isDestructive {
                 Label("This cannot be undone.", systemImage: "exclamationmark.triangle")
                     .font(.caption).foregroundStyle(.orange)
@@ -139,26 +178,43 @@ struct DDLEditorView: View {
             }
 
             HStack {
-                // A TRUNCATE on a big table takes a while and the sheet otherwise
-                // looks idle, so it says what it is doing — and Cancel stops being
-                // offered, since closing wouldn't stop the statement anyway.
+                // A change to a big table takes a while, or waits for a transaction
+                // that holds the table — so it says what it is doing, and Cancel stops
+                // the statement instead of closing the sheet.
                 if running {
                     ProgressView().controlSize(.small)
                     Text(operation.progressTitle).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Cancel") { onClose() }
-                    .disabled(running)
-                Button(operation.isDestructive ? "Drop" : "Apply", role: operation.isDestructive ? .destructive : nil) {
+                Button("Cancel", role: .cancel) { if let task { task.cancel() } else { onClose() } }
+                    .keyboardShortcut(.cancelAction)
+                Button(operation.confirmLabel, role: operation.isDestructive ? .destructive : nil) {
                     apply()
                 }
-                .keyboardShortcut(.defaultAction)
-                .disabled(generatedSQL.isEmpty || running)
+                // Return must not be enough to drop something.
+                .keyboardShortcut(operation.isDestructive ? nil : .defaultAction)
+                .disabled(generatedSQL.isEmpty || running || isLoadingColumn)
             }
         }
         .padding(20)
         .frame(width: 520)
         .onAppear(perform: prefill)
+        .task {
+            guard operation.changesColumn else { return }
+            isLoadingColumn = true
+            defer { isLoadingColumn = false }
+            do {
+                let loaded = try await loadColumn()
+                // The tree shows a bare `decimal`; confirming that would drop the digits
+                // after the point. Unless the user has typed their own by now.
+                if let loaded, case .changeColumnType(_, _, _, let currentType) = operation, dataType == currentType {
+                    dataType = loaded.type
+                }
+                definition = loaded?.definition
+            } catch {
+                errorMessage = ConnectionSession.message(for: error)
+            }
+        }
     }
 
     // MARK: Inputs per operation
@@ -186,7 +242,7 @@ struct DDLEditorView: View {
             .formStyle(.columns)
         case .createTable:
             createTableInputs
-        case .setNullability, .dropColumn, .dropIndex, .dropTable, .truncateTable:
+        case .setNullability, .dropColumn, .dropIndex, .dropTable, .dropView, .truncateTable:
             EmptyView()
         }
     }
@@ -240,11 +296,11 @@ struct DDLEditorView: View {
             return SchemaDDL.renameColumn(from: column, to: name, schema: schema, table: table, for: engine)
         case .changeColumnType(_, let table, let column, _):
             guard !dataType.isEmpty else { return "" }
-            let spec = SchemaDDL.ColumnSpec(name: column, dataType: dataType)
-            return SchemaDDL.changeColumnType(spec, schema: schema, table: table, for: engine)
-        case .setNullability(_, let table, let column, let type, let makeNullable):
-            return SchemaDDL.setColumnNullability(column, isNullable: makeNullable, dataType: type,
-                                                  schema: schema, table: table, for: engine)
+            return SchemaDDL.changeColumnType(column, to: dataType, current: definition,
+                                              schema: schema, table: table, for: engine) ?? ""
+        case .setNullability(_, let table, let column, let makeNullable):
+            return SchemaDDL.setColumnNullability(column, isNullable: makeNullable, current: definition,
+                                                  schema: schema, table: table, for: engine) ?? ""
         case .dropColumn(_, let table, let column):
             return SchemaDDL.dropColumn(column, schema: schema, table: table, for: engine)
         case .createIndex(_, let table, _):
@@ -264,6 +320,8 @@ struct DDLEditorView: View {
             return SchemaDDL.renameTable(from: table, to: name, schema: schema, for: engine)
         case .dropTable(_, let table):
             return SchemaDDL.dropTable(name: table, schema: schema, ifExists: true, for: engine)
+        case .dropView(_, let view, let isMaterialized):
+            return SchemaDDL.dropView(name: view, schema: schema, isMaterialized: isMaterialized, for: engine)
         case .truncateTable(_, let table):
             return SchemaDDL.truncateTable(name: table, schema: schema, for: engine)
         }
@@ -277,6 +335,7 @@ struct DDLEditorView: View {
         switch operation {
         case .renameColumn(_, _, let column): name = column
         case .renameTable(_, let table): name = table
+        case .createTable: newColumns[0].dataType = SchemaDDL.autoIncrementType(for: engine)
         case .changeColumnType(_, _, _, let currentType): dataType = currentType
         case .createIndex(_, let table, let columns):
             columnsText = columns.joined(separator: ", ")
@@ -290,9 +349,10 @@ struct DDLEditorView: View {
         guard !sql.isEmpty else { return }
         running = true
         errorMessage = nil
-        Task {
+        task = Task {
             let failure = await onRun(sql)
             running = false
+            task = nil
             if let failure { errorMessage = failure } else { onClose() }
         }
     }

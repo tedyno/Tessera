@@ -54,41 +54,43 @@ private struct ContentModals: ViewModifier {
         }
         .confirmationDialog("Run this destructive statement?",
                             isPresented: $app.showingDestructiveConfirm, titleVisibility: .visible) {
-            Button("Run Anyway", role: .destructive) { app.confirmDestructiveRun() }
-            Button("Cancel", role: .cancel) { app.cancelDestructiveRun() }
+            Button("Run Anyway", role: .destructive) { app.confirmWrite() }
+            Button("Cancel", role: .cancel) { app.cancelWrite() }
         } message: {
             Text(app.destructiveSummary)
         }
         .sheet(item: $app.ddlOperation) { operation in
             DDLEditorView(operation: operation,
                           engine: app.currentEngine,
+                          isReadOnly: app.currentIsReadOnly,
+                          loadColumn: { try await app.console.currentColumn(for: operation) },
                           onRun: { await app.runDDL($0, for: operation) },
                           onClose: { app.ddlOperation = nil })
                 .tesseraModalBackground()
         }
-        .sheet(item: $app.importTarget) { target in
+        .sheet(item: $app.importSheet) { sheet in
             Group {
-                if let context = app.importContext(for: target) {
+                if let context = sheet.context {
                     ImportView(context: context, service: app.dumpService,
-                               jobs: app.backgroundJobs) { app.importTarget = nil }
+                               jobs: app.backgroundJobs) { app.importSheet = nil }
                 } else {
                     VStack(spacing: 12) {
                         Text("Cannot import into this connection.")
-                        Button("Close") { app.importTarget = nil }
+                        Button("Close") { app.importSheet = nil }
                     }.padding(30)
                 }
             }
             .tesseraModalBackground()
         }
-        .sheet(item: $app.exportTarget) { target in
+        .sheet(item: $app.exportSheet) { sheet in
             Group {
-                if let context = app.exportContext(for: target) {
+                if let context = sheet.context {
                     ExportView(context: context, service: app.dumpService,
-                               jobs: app.backgroundJobs) { app.exportTarget = nil }
+                               jobs: app.backgroundJobs) { app.exportSheet = nil }
                 } else {
                     VStack(spacing: 12) {
                         Text("Cannot export this connection.")
-                        Button("Close") { app.exportTarget = nil }
+                        Button("Close") { app.exportSheet = nil }
                     }.padding(30)
                 }
             }
@@ -133,6 +135,14 @@ private struct ContentModals: ViewModifier {
         } message: { failure in
             Text(verbatim: failure)
         }
+        .alert(Text("Keychain"),
+               isPresented: Binding(get: { app.connections.secretsFailure != nil },
+                                    set: { if !$0 { app.connections.secretsFailure = nil } }),
+               presenting: app.connections.secretsFailure) { _ in
+            Button { app.connections.secretsFailure = nil } label: { Text("OK") }
+        } message: { failure in
+            Text(verbatim: failure)
+        }
         // A changed SSH host key blocks the connect; trusting the new key must be
         // an explicit decision, so it gets a real dialog, not just an error line.
         .alert(Text("SSH host key changed"),
@@ -168,10 +178,10 @@ private struct ContentModals: ViewModifier {
         }
         .confirmationDialog("This connection is read-only",
                             isPresented: $app.showingReadOnlyConfirm) {
-            Button("Write Anyway", role: .destructive) { app.confirmReadOnlyCommit() }
-            Button("Cancel", role: .cancel) { app.cancelReadOnlyCommit() }
+            Button("Write Anyway", role: .destructive) { app.confirmWrite() }
+            Button("Cancel", role: .cancel) { app.cancelWrite() }
         } message: {
-            Text("You marked this connection read-only. Save the edited rows to the database?")
+            Text("You marked this connection read-only. Write to its database anyway?")
         }
         .mcpApprovalSheet(app)
     }
