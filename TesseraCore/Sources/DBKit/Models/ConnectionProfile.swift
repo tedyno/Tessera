@@ -188,4 +188,12 @@ public struct NetworkEndpoint: Sendable, Hashable {
         self.host = host
         self.port = port
     }
+
+    /// The name a certificate has to carry: the profile's host even when the connection
+    /// goes through a tunnel. Nil for an IP address, which TLS can't ask for by name.
+    public static func tlsServerName(for host: String) -> String? {
+        let isAddress = host.contains(":")
+            || host.range(of: #"^\d{1,3}(\.\d{1,3}){3}$"#, options: .regularExpression) != nil
+        return isAddress || host.isEmpty ? nil : host
+    }
 }

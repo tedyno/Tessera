@@ -129,102 +129,115 @@ final class RowEditSQLTests: XCTestCase {
                         ColumnDescriptor(name: "name", typeName: "text")]
 
     func testDetectEditableSelectStar() {
-        let src = RowEditSQL.detectEditSource(sql: "SELECT * FROM users", columns: cols, schema: schema())
+        let src = RowEditSQL.detectEditSource(sql: "SELECT * FROM users", columns: cols, schema: schema(), dialect: pg)
         XCTAssertEqual(src, EditSource(schema: "public", table: "users",
                                        primaryKeys: ["id"], autoIncrementColumns: ["id"]))
     }
 
     func testDetectRejectsJoinAndProjection() {
         XCTAssertNil(RowEditSQL.detectEditSource(sql: "SELECT * FROM users JOIN a ON a.id = users.id",
-                                                 columns: cols, schema: schema()))
+                                                 columns: cols, schema: schema(), dialect: pg))
         XCTAssertNil(RowEditSQL.detectEditSource(sql: "SELECT id, name FROM users",
-                                                 columns: cols, schema: schema()))
+                                                 columns: cols, schema: schema(), dialect: pg))
     }
 
     func testDetectRejectsWhenPrimaryKeyMissingFromResult() {
         let noID = [ColumnDescriptor(name: "name", typeName: "text")]
-        XCTAssertNil(RowEditSQL.detectEditSource(sql: "SELECT * FROM users", columns: noID, schema: schema()))
-    }
-
-    // MARK: Projected-column recovery (zero-row headers)
-
-    private func projNames(_ sql: String) -> [String]? {
-        RowEditSQL.projectedColumns(sql: sql, schema: schema())?.map(\.name)
-    }
-    private func projCols(_ sql: String) -> [ColumnDescriptor]? {
-        RowEditSQL.projectedColumns(sql: sql, schema: schema())
-    }
-
-    func testProjectionStarSingleTable() {
-        XCTAssertEqual(projNames("SELECT * FROM users"), ["id", "name"])
-        // A zero-row filter or ordering doesn't change the shape.
-        XCTAssertEqual(projNames("SELECT * FROM users WHERE 1 = 0 ORDER BY id LIMIT 5"), ["id", "name"])
-        XCTAssertEqual(projNames("SELECT * FROM public.users"), ["id", "name"])
-        // Star carries the schema's types.
-        XCTAssertEqual(projCols("SELECT * FROM users")?.map(\.typeName), ["int8", "text"])
-        XCTAssertEqual(projCols("SELECT u.* FROM users u")?.map(\.name), ["id", "name"])
-    }
-
-    func testProjectionStarAcrossJoinConcatenatesInFromOrder() {
-        XCTAssertEqual(projNames("SELECT * FROM users u JOIN events e ON e.id = u.id"),
-                       ["id", "name", "payload"])
-        XCTAssertEqual(projNames("SELECT * FROM users, events"), ["id", "name", "payload"])
-        XCTAssertEqual(projNames("SELECT * FROM events LEFT OUTER JOIN users ON true"),
-                       ["payload", "id", "name"])
-    }
-
-    func testProjectionExplicitListNamesAndTypes() {
-        // Plain columns keep their names; a known column gets its schema type, an
-        // unknown one a blank type.
-        let cols = projCols("SELECT id, name, missing FROM users")
-        XCTAssertEqual(cols?.map(\.name), ["id", "name", "missing"])
-        XCTAssertEqual(cols?.map(\.typeName), ["int8", "text", ""])
-        XCTAssertEqual(projNames("SELECT u.id, u.name FROM users u"), ["id", "name"])
-    }
-
-    func testProjectionAliasesAndExpressions() {
-        XCTAssertEqual(projNames("SELECT id AS pk, name n FROM users"), ["pk", "n"])
-        // Expressions with no alias are named by their (whitespace-collapsed) text;
-        // commas inside a function call don't split the list.
-        XCTAssertEqual(projNames("SELECT count(*), coalesce(name, id) FROM users"),
-                       ["count(*)", "coalesce(name, id)"])
-        XCTAssertEqual(projNames("SELECT price * 2 AS total FROM users"), ["total"])
-        // A trailing operand is not mistaken for an alias.
-        XCTAssertEqual(projNames("SELECT a + b FROM users"), ["a + b"])
-        // Alias with a blank type when the underlying value is an expression.
-        XCTAssertEqual(projCols("SELECT count(*) AS n FROM users")?.map(\.typeName), [""])
-    }
-
-    func testProjectionJoinFormsFromReviewFindings() {
-        // STRAIGHT_JOIN is the join keyword itself, not a modifier — its table counts.
-        XCTAssertEqual(projNames("SELECT * FROM users straight_join events"),
-                       ["id", "name", "payload"])
-        // Schema-qualified star.
-        XCTAssertEqual(projNames("SELECT public.users.* FROM public.users"), ["id", "name"])
-        // A parenthesised ON / USING condition is not mistaken for a subquery.
-        XCTAssertEqual(projNames("SELECT * FROM users u JOIN events e ON lower(u.name) = e.payload"),
-                       ["id", "name", "payload"])
-        XCTAssertEqual(projNames("SELECT * FROM users JOIN events USING (id)"),
-                       ["id", "name", "payload"])
-        // Trailing alias after a CASE expression.
-        XCTAssertEqual(projNames("SELECT CASE WHEN id > 0 THEN 1 ELSE 0 END status FROM users"),
-                       ["status"])
-    }
-
-    func testProjectionReturnsNilWhenStarUnresolvable() {
-        XCTAssertNil(projNames("SELECT * FROM (SELECT 1) x"))   // subquery in FROM
-        XCTAssertNil(projNames("SELECT * FROM missing"))        // unknown table
-        XCTAssertNil(projNames("UPDATE users SET name = 'x'"))  // not a SELECT
-        // An explicit list still works even when FROM is a subquery (names only).
-        XCTAssertEqual(projNames("SELECT id, name FROM (SELECT * FROM users) x"), ["id", "name"])
+        XCTAssertNil(RowEditSQL.detectEditSource(sql: "SELECT * FROM users", columns: noID, schema: schema(), dialect: pg))
     }
 
     func testDetectKeylessTableFallsBack() {
         let src = RowEditSQL.detectEditSource(sql: "SELECT * FROM events",
                                               columns: [ColumnDescriptor(name: "payload", typeName: "text")],
-                                              schema: schema())
+                                              schema: schema(), dialect: pg)
         XCTAssertEqual(src?.primaryKeys, [])
         XCTAssertEqual(src?.table, "events")
+    }
+
+    private func detect(_ sql: String, _ dialect: (any SQLDialect)? = nil,
+                        origin: ColumnOrigin? = nil) -> EditSource? {
+        RowEditSQL.detectEditSource(
+            sql: sql, columns: cols.map { ColumnDescriptor(name: $0.name, typeName: $0.typeName, origin: origin) },
+            schema: schema(), dialect: dialect ?? pg)
+    }
+
+    /// Each returns rows that aren't simply rows of `users`; writing them back would
+    /// change the wrong table.
+    func testDetectRejectsCombinedSources() {
+        for sql in ["SELECT * FROM users, events", "SELECT * FROM users EXCEPT SELECT * FROM events",
+                    "SELECT * FROM users INTERSECT SELECT * FROM events", "SELECT * FROM users NATURAL JOIN events",
+                    "SELECT * FROM users; SELECT * FROM events", "SELECT DISTINCT * FROM users",
+                    "SELECT * FROM (SELECT * FROM users) u", "SELECT * FROM users()"] {
+            XCTAssertNil(detect(sql), sql)
+        }
+    }
+
+    func testDetectAcceptsWhatFollowsTheTable() {
+        for sql in ["SELECT * FROM users u WHERE id IN (SELECT 1, 2) ORDER BY id LIMIT 5;",
+                    "SELECT u.* FROM public.users AS u -- mine", #"select * from "users""#] {
+            XCTAssertEqual(detect(sql)?.table, "users", sql)
+        }
+        XCTAssertNil(detect(#"SELECT * FROM "Users""#), "a quoted name is case-sensitive")
+    }
+
+    /// The server's own word on which table was read beats the name in the text.
+    func testDetectTrustsTheServersOrigin() {
+        XCTAssertNil(detect("SELECT * FROM users", origin: .id(42)))
+        XCTAssertNil(detect("SELECT * FROM users", MySQLDialect(), origin: .name(schema: "public", table: "people")))
+        XCTAssertEqual(detect("SELECT * FROM users", MySQLDialect(),
+                              origin: .name(schema: "public", table: "users"))?.table, "users")
+    }
+
+    // MARK: How many rows a write is meant to touch
+
+    func testStepsCarryTheExpectedRowCount() {
+        let steps = RowEditSQL.steps(source: users, result: usersResult(),
+                                     edits: [0: ["active": "false"], 1: ["active": "false"]], deletes: [],
+                                     inserts: [["name": "Carol"]], dialect: pg)
+        XCTAssertEqual(steps.map(\.expectedRows), [2, 1])
+    }
+
+    func testIdenticalKeylessRowsShareOneStatement() {
+        let source = EditSource(schema: "public", table: "logs", primaryKeys: [], autoIncrementColumns: [])
+        let twins = result([("a", "INTEGER"), ("b", "text")], [["1", "x"], ["1", "x"]])
+        let steps = RowEditSQL.steps(source: source, result: twins, edits: [:], deletes: [0, 1], inserts: [],
+                                     dialect: pg)
+        XCTAssertEqual(steps, [TransactionStep(
+            sql: #"DELETE FROM "public"."logs" WHERE "a" = 1 AND "b" = 'x';"#, expectedRows: 2)])
+    }
+
+    func testTypesWithoutEqualityAreComparedAsText() {
+        let source = EditSource(schema: "s", table: "t", primaryKeys: [], autoIncrementColumns: [])
+        let row = result([("j", "json"), ("n", "text")], [["{}", nil]])
+        func clause(_ dialect: any SQLDialect) -> String {
+            RowEditSQL.statements(source: source, result: row, edits: [:], deletes: [0], inserts: [], dialect: dialect)[0]
+        }
+        XCTAssertEqual(clause(pg), #"DELETE FROM "s"."t" WHERE "j"::text = '{}' AND "n" IS NULL;"#)
+        XCTAssertEqual(clause(MySQLDialect()), "DELETE FROM `s`.`t` WHERE CAST(`j` AS CHAR) = '{}' AND `n` IS NULL;")
+    }
+
+    // MARK: Literals
+
+    func testBackslashesAreEscapedWhereTheEngineReadsThem() {
+        let edits: [Int: [String: String?]] = [0: ["name": #"C:\new\"#]]
+        func update(_ dialect: any SQLDialect) -> String {
+            RowEditSQL.statements(source: users, result: usersResult(), edits: edits, deletes: [], inserts: [],
+                                  dialect: dialect)[0]
+        }
+        XCTAssertTrue(update(pg).contains(#"'C:\new\'"#))
+        XCTAssertTrue(update(MySQLDialect()).contains(#"'C:\\new\\'"#))
+        XCTAssertTrue(update(MariaDBDialect()).contains(#"'C:\\new\\'"#))
+        var plain = SQLSyntax.mysql
+        plain.backslashEscapes = false
+        XCTAssertTrue(update(MySQLDialect(syntax: plain)).contains(#"'C:\new\'"#))
+    }
+
+    func testBinaryValuesBecomeHexLiterals() {
+        XCTAssertEqual(SQLTypes.literal("0x0aFF", typeName: "varbinary", dialect: MySQLDialect()), "X'0aFF'")
+        XCTAssertEqual(SQLTypes.literal("0x0aff", typeName: "BLOB", dialect: SQLiteDialect()), "X'0aff'")
+        XCTAssertEqual(SQLTypes.literal("0x0aff", typeName: "varchar", dialect: MySQLDialect()), "'0x0aff'")
+        XCTAssertEqual(SQLTypes.literal("0x'; DROP", typeName: "blob", dialect: MySQLDialect()), "'0x''; DROP'")
+        XCTAssertEqual(SQLTypes.literal("5", typeName: "bit", dialect: MySQLDialect()), "5")
     }
 
     // MARK: Data-view SQL
@@ -233,13 +246,13 @@ final class RowEditSQLTests: XCTestCase {
         let sql = DataViewSQL.select(
             schema: "public", table: "users", filter: "active = true",
             sortOrder: [.init(column: "id", ascending: true)],
-            limit: 100, offset: 200, orderOverride: nil, unlimited: false, dialect: pg)
+            limit: 100, offset: 200, unlimited: false, dialect: pg)
         XCTAssertEqual(sql, #"SELECT * FROM "public"."users" WHERE active = true ORDER BY "id" ASC LIMIT 100 OFFSET 200"#)
     }
 
     func testDataViewUnlimitedDropsPaging() {
         let sql = DataViewSQL.select(schema: "public", table: "users", filter: "",
-                                     sortOrder: [], limit: 100, offset: nil, orderOverride: nil,
+                                     sortOrder: [], limit: 100, offset: nil,
                                      unlimited: true, dialect: pg)
         XCTAssertEqual(sql, #"SELECT * FROM "public"."users""#)
     }
@@ -260,5 +273,34 @@ final class RowEditSQLTests: XCTestCase {
         let sql = DataViewSQL.rewriteOrderBy("SELECT * FROM t WHERE note = 'a limit b'",
                                              sortOrder: [.init(column: "id", ascending: true)], dialect: pg)
         XCTAssertEqual(sql, #"SELECT * FROM t WHERE note = 'a limit b' ORDER BY "id" ASC"#)
+    }
+
+    func testRewriteOrderByLeavesSubqueriesAndWindowsAlone() {
+        let sort = [DataViewSQL.SortKey(column: "id", ascending: true)]
+        XCTAssertEqual(
+            DataViewSQL.rewriteOrderBy("SELECT * FROM (SELECT * FROM t ORDER BY x LIMIT 3) s", sortOrder: sort, dialect: pg),
+            #"SELECT * FROM (SELECT * FROM t ORDER BY x LIMIT 3) s ORDER BY "id" ASC"#)
+        XCTAssertEqual(
+            DataViewSQL.rewriteOrderBy("SELECT rank() OVER (ORDER BY x) FROM t;", sortOrder: sort, dialect: pg),
+            #"SELECT rank() OVER (ORDER BY x) FROM t ORDER BY "id" ASC;"#)
+        XCTAssertEqual(
+            DataViewSQL.rewriteOrderBy("SELECT * FROM t -- all of it", sortOrder: sort, dialect: pg),
+            #"SELECT * FROM t ORDER BY "id" ASC -- all of it"#)
+    }
+
+    func testFilterEndingInACommentKeepsTheLimit() {
+        let sql = DataViewSQL.select(schema: "public", table: "users", filter: "id > 1; -- mine", sortOrder: [],
+                                     limit: 10, offset: nil, unlimited: false, dialect: pg)
+        XCTAssertEqual(sql, #"SELECT * FROM "public"."users" WHERE id > 1 LIMIT 10"#)
+    }
+
+    func testPagesAreCutFromOneTotalOrder() {
+        func page(_ sort: [DataViewSQL.SortKey]) -> String {
+            DataViewSQL.select(schema: "s", table: "t", filter: "", sortOrder: sort, limit: 2, offset: 4,
+                               tieBreakers: ["id", "part"], unlimited: false, dialect: pg)
+        }
+        XCTAssertEqual(page([]), #"SELECT * FROM "s"."t" ORDER BY "id", "part" LIMIT 2 OFFSET 4"#)
+        XCTAssertEqual(page([.init(column: "name", ascending: false), .init(column: "id", ascending: false)]),
+                       #"SELECT * FROM "s"."t" ORDER BY "name" DESC, "id" DESC, "part" LIMIT 2 OFFSET 4"#)
     }
 }

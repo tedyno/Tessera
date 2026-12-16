@@ -86,4 +86,13 @@ final class XLSXWriterTests: XCTestCase {
         }
         return parts
     }
+
+    func testExcelLimits() throws {
+        let column = [ColumnDescriptor(name: "a", typeName: "text")]
+        let long = QueryResult(columns: column, rows: [[Cell(String(repeating: "x", count: 40_000))]])
+        let workbook = String(decoding: try XLSXWriter.workbook(from: long), as: UTF8.self)
+        XCTAssertTrue(workbook.contains(">" + String(repeating: "x", count: 32_767) + "<"))
+        let many = QueryResult(columns: column, rows: Array(repeating: [.null], count: XLSXWriter.maxRows + 1))
+        XCTAssertThrowsError(try XLSXWriter.workbook(from: many)) { XCTAssertTrue($0 is XLSXWriter.TooManyRows) }
+    }
 }

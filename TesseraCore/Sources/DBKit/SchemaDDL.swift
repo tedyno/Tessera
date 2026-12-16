@@ -58,41 +58,43 @@ public enum SchemaDDL {
             + "RENAME COLUMN \(quote(oldName, for: engine)) TO \(quote(newName, for: engine));"
     }
 
-    /// Changing a column's type differs per engine: Postgres uses ALTER COLUMN …
-    /// TYPE, MySQL redefines the whole column with MODIFY.
-    public static func changeColumnType(_ column: ColumnSpec, schema: String?, table: String,
-                                        for engine: DatabaseKind) -> String {
-        let target = qualified(schema: schema, table: table, for: engine)
+    /// MySQL can only redefine a column whole, so changing one needs `current`, its
+    /// definition as it is now; without it there is nothing safe to generate (nil).
+    public static func changeColumnType(_ name: String, to dataType: String, current: MySQLColumnDefinition? = nil,
+                                        schema: String?, table: String, for engine: DatabaseKind) -> String? {
+        let target = "ALTER TABLE \(qualified(schema: schema, table: table, for: engine))"
+        let column = quote(name, for: engine)
         switch engine {
-        case .postgres:
-            return "ALTER TABLE \(target) ALTER COLUMN \(quote(column.name, for: engine)) "
-                + "TYPE \(column.dataType);"
-        case .mysql, .mariadb:
-            return "ALTER TABLE \(target) MODIFY COLUMN \(column.definition(for: engine));"
-        case .sqlite:
-            // SQLite can't retype a column without rebuilding the table; the UI
-            // hides this operation (see supports(_:for:)).
-            return "-- SQLite cannot change a column's type without a table rebuild"
-        case .redis:
-            return "-- Redis has no columns"   // unreachable: DDL is SQL-only
+        case .postgres: return "\(target) ALTER COLUMN \(column) TYPE \(dataType);"
+        case .mysql, .mariadb: return current.map { "\(target) MODIFY COLUMN \(column) \($0.modified(type: dataType));" }
+        case .sqlite, .redis: return nil   // the UI hides this operation (see `supports`)
         }
     }
 
-    public static func setColumnNullability(_ name: String, isNullable: Bool, dataType: String,
-                                            schema: String?, table: String,
-                                            for engine: DatabaseKind) -> String {
-        let target = qualified(schema: schema, table: table, for: engine)
+    public static func setColumnNullability(_ name: String, isNullable: Bool, current: MySQLColumnDefinition? = nil,
+                                            schema: String?, table: String, for engine: DatabaseKind) -> String? {
+        let target = "ALTER TABLE \(qualified(schema: schema, table: table, for: engine))"
+        let column = quote(name, for: engine)
         switch engine {
-        case .postgres:
-            let action = isNullable ? "DROP NOT NULL" : "SET NOT NULL"
-            return "ALTER TABLE \(target) ALTER COLUMN \(quote(name, for: engine)) \(action);"
-        case .mysql, .mariadb:
-            let spec = ColumnSpec(name: name, dataType: dataType, isNullable: isNullable)
-            return "ALTER TABLE \(target) MODIFY COLUMN \(spec.definition(for: engine));"
-        case .sqlite:
-            return "-- SQLite cannot change a column's nullability without a table rebuild"
-        case .redis:
-            return "-- Redis has no columns"   // unreachable: DDL is SQL-only
+        case .postgres: return "\(target) ALTER COLUMN \(column) \(isNullable ? "DROP NOT NULL" : "SET NOT NULL");"
+        case .mysql, .mariadb: return current.map { "\(target) MODIFY COLUMN \(column) \($0.modified(isNullable: isNullable));" }
+        case .sqlite, .redis: return nil
+        }
+    }
+
+    /// The statement whose second column is what `MySQLColumnDefinition` reads, for the
+    /// engines that need one to change a column.
+    public static func showCreateTable(_ table: String, schema: String?, for engine: DatabaseKind) -> String? {
+        engine == .mysql || engine == .mariadb
+            ? "SHOW CREATE TABLE \(qualified(schema: schema, table: table, for: engine))" : nil
+    }
+
+    /// A type for a new table's generated key.
+    public static func autoIncrementType(for engine: DatabaseKind) -> String {
+        switch engine {
+        case .postgres, .redis: "serial"
+        case .mysql, .mariadb: "int AUTO_INCREMENT"
+        case .sqlite: "integer"   // as the primary key, an alias of the rowid
         }
     }
 
@@ -142,6 +144,11 @@ public enum SchemaDDL {
                                  for engine: DatabaseKind) -> String {
         "DROP TABLE \(ifExists ? "IF EXISTS " : "")"
             + "\(qualified(schema: schema, table: name, for: engine));"
+    }
+
+    public static func dropView(name: String, schema: String?, isMaterialized: Bool,
+                                for engine: DatabaseKind) -> String {
+        "DROP \(isMaterialized ? "MATERIALIZED VIEW" : "VIEW") \(qualified(schema: schema, table: name, for: engine));"
     }
 
     public static func renameTable(from oldName: String, to newName: String, schema: String?,

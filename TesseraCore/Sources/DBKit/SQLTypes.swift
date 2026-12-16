@@ -23,12 +23,16 @@ public enum SQLTypes {
         numeric.contains(typeName.lowercased())
     }
 
-    /// A SQL literal for a cell value: `NULL`, an unquoted number for numeric columns,
-    /// or a single-quoted, quote-escaped string. Used for generated filters and for
-    /// "Copy as SQL INSERT".
-    public static func literal(_ value: String?, typeName: String) -> String {
+    /// A SQL literal for a cell value: `NULL`, an unquoted number for a numeric column
+    /// whose text really is one (`NaN` or `$1.00` must be quoted), else a string.
+    public static func literal(_ value: String?, typeName: String, dialect: any SQLDialect) -> String {
         guard let value else { return "NULL" }
-        if isNumeric(typeName) { return value }
-        return "'" + value.replacingOccurrences(of: "'", with: "''") + "'"
+        if let special = dialect.specialLiteral(value, typeName: typeName) { return special }
+        if isNumeric(typeName), looksNumeric(value) { return value }
+        return dialect.stringLiteral(value)
+    }
+
+    static func looksNumeric(_ text: String) -> Bool {
+        text.range(of: #"^-?\d+(\.\d+)?([eE][+-]?\d+)?$"#, options: .regularExpression) != nil
     }
 }

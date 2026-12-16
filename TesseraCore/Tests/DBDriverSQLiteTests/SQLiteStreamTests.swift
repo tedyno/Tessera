@@ -64,7 +64,7 @@ final class SQLiteStreamTests: XCTestCase {
     func testStreamCSVExportEndToEnd() async throws {
         try await seed(5)
         let out = InMemoryByteSink()
-        let exporter = StreamingResultExport(format: .csv, into: out)
+        let exporter = StreamingResultExport(format: .csv, into: out, dialect: SQLiteDialect())
         try await driver.stream("SELECT id, name FROM t ORDER BY id", batchSize: 2, into: exporter)
 
         let buffered = try await driver.execute("SELECT id, name FROM t ORDER BY id", maxRows: nil)
@@ -78,7 +78,7 @@ final class SQLiteStreamTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: url) }
 
         let summary = try await StreamingResultExport.export(
-            "SELECT id, name FROM t ORDER BY id", from: driver, format: .csv, to: url, batchSize: 250)
+            "SELECT id, name FROM t ORDER BY id", from: driver, format: .csv, dialect: SQLiteDialect(), to: url, batchSize: 250)
 
         let buffered = try await driver.execute("SELECT id, name FROM t ORDER BY id", maxRows: nil)
         let written = try String(contentsOf: url, encoding: .utf8)
@@ -95,7 +95,7 @@ final class SQLiteStreamTests: XCTestCase {
         try "stale contents".write(to: url, atomically: true, encoding: .utf8)
 
         _ = try await StreamingResultExport.export(
-            "SELECT id, name FROM t ORDER BY id", from: driver, format: .sql, table: "t", to: url)
+            "SELECT id, name FROM t ORDER BY id", from: driver, format: .sql, table: "t", dialect: SQLiteDialect(), to: url)
         let written = try String(contentsOf: url, encoding: .utf8)
         XCTAssertTrue(written.hasPrefix("INSERT INTO t"))
         XCTAssertFalse(written.contains("stale"))

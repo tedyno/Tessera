@@ -2,23 +2,13 @@ import Foundation
 import SQLite3
 import DBKit
 
-/// Holds the raw sqlite3 handle so `cancelRunningQuery` can call
-/// `sqlite3_interrupt` from any thread while a query blocks the work queue.
-/// The interrupt runs *inside* the lock, so `clear()` (called before
-/// `sqlite3_close_v2`) can never race a freed handle.
-private final class SQLiteHandleBox: @unchecked Sendable {
+/// One piece of work on the queue, which SQLite asks every so often whether to go on.
+private final class SQLiteRun: @unchecked Sendable {
     private let lock = NSLock()
-    private var handle: OpaquePointer?
+    private var cancelled = false
 
-    func set(_ new: OpaquePointer?) {
-        lock.lock(); handle = new; lock.unlock()
-    }
-
-    func interrupt() {
-        lock.lock()
-        if let handle { sqlite3_interrupt(handle) }
-        lock.unlock()
-    }
+    var isCancelled: Bool { lock.withLock { cancelled } }
+    func cancel() { lock.withLock { cancelled = true } }
 }
 
 /// SQLite driver on the system libsqlite3 (`import SQLite3`) — no external
@@ -31,17 +21,50 @@ public final class SQLiteDriver: DatabaseDriver, @unchecked Sendable {
     private let queue = DispatchQueue(label: "io.github.tedyno.tessera.sqlite")
     /// Confined to `queue`.
     private var db: OpaquePointer?
-    private let box = SQLiteHandleBox()
+    /// Confined to `queue`.
+    private var state = SQLSessionState()
+    private let readOnly: Bool
+    /// What `dedicatedSession` opens again. Confined to `queue`.
+    private var location: String?
 
-    public init() {}
+    public init() { readOnly = false }
+    private init(readOnly: Bool) { self.readOnly = readOnly }
 
     // MARK: Lifecycle
 
+    /// Whether the file looks like a SQLite database, going by its first bytes. An empty
+    /// one is a database nothing was written to yet.
+    public static func isDatabase(atPath path: String) -> Bool {
+        guard let file = FileHandle(forReadingAtPath: path) else { return false }
+        defer { try? file.close() }
+        guard let header = try? file.read(upToCount: 16) else { return true }
+        return header.isEmpty || header == Data("SQLite format 3\0".utf8)
+    }
+
     public func connect(profile: ConnectionProfile, secrets: Secrets, endpoint: NetworkEndpoint) async throws {
-        let path = profile.database
+        // An in-memory database lives in its connection; a name lets others share it.
+        let path = profile.database == ":memory:"
+            ? "file:tessera-\(UUID().uuidString)?mode=memory&cache=shared" : profile.database
+        try await open(path)
+    }
+
+    public func dedicatedSession(readOnly: Bool) async throws -> any DatabaseDriver {
+        guard let location = try await onQueue({ self.location }) else { throw DatabaseError.notConnected }
+        let driver = SQLiteDriver(readOnly: readOnly)
+        try await driver.open(location)
+        return driver
+    }
+
+    private func open(_ path: String) async throws {
         try await onQueue {
+            if let db = self.db {
+                sqlite3_close_v2(db)
+                self.db = nil
+            }
+            self.state = SQLSessionState()
             var handle: OpaquePointer?
-            let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+            var flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+            if path.hasPrefix("file:") { flags |= SQLITE_OPEN_URI }
             guard sqlite3_open_v2(path, &handle, flags, nil) == SQLITE_OK, let handle else {
                 let message = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "could not open"
                 if let handle { sqlite3_close_v2(handle) }
@@ -50,23 +73,27 @@ public final class SQLiteDriver: DatabaseDriver, @unchecked Sendable {
             sqlite3_busy_timeout(handle, 5000)
             // Match server engines, which enforce foreign keys by default.
             sqlite3_exec(handle, "PRAGMA foreign_keys = ON", nil, nil, nil)
+            if self.readOnly { sqlite3_exec(handle, "PRAGMA query_only = ON", nil, nil, nil) }
             self.db = handle
-            self.box.set(handle)
+            self.location = path
         }
     }
 
     public func close() async {
         try? await onQueue {
-            self.box.set(nil)   // interrupts turn into no-ops before the handle dies
             if let db = self.db { sqlite3_close_v2(db) }
             self.db = nil
+            self.location = nil
         }
     }
 
-    public nonisolated func cancelRunningQuery() async {
-        // Not on the queue — that's the point: the queue is busy running the
-        // query this is meant to abort.
-        box.interrupt()
+    public func transactionState() async -> TransactionState {
+        let isOpen = try? await onQueue { self.db.map { sqlite3_get_autocommit($0) == 0 } ?? false }
+        return isOpen == true ? .open : .none
+    }
+
+    public func holdsState() async -> Bool {
+        (try? await onQueue { !self.state.isDisposable }) ?? false
     }
 
     public func serverVersion() async throws -> String {
@@ -76,15 +103,15 @@ public final class SQLiteDriver: DatabaseDriver, @unchecked Sendable {
     // MARK: Queries
 
     public func execute(_ sql: String, maxRows: Int?) async throws -> QueryResult {
-        try await onQueue {
-            guard let db = self.db else { throw DatabaseError.notConnected }
-            return try Self.run(sql, on: db, maxRows: maxRows)
+        try await onDatabase { db in
+            let result = try Self.run(sql, on: db, maxRows: maxRows)
+            self.state.succeeded(sql, syntax: .sqlite, serverState: sqlite3_get_autocommit(db) == 0 ? .open : TransactionState.none)
+            return result
         }
     }
 
     public func stream(_ sql: String, batchSize: Int, into sink: RowSink) async throws {
-        try await onQueue {
-            guard let db = self.db else { throw DatabaseError.notConnected }
+        try await onDatabase { db in
             try Self.stream(sql, on: db, batchSize: max(1, batchSize), into: sink)
         }
     }
@@ -148,17 +175,27 @@ public final class SQLiteDriver: DatabaseDriver, @unchecked Sendable {
         try sink.finish()
     }
 
-    public func executeTransaction(_ statements: [String]) async throws {
-        try await onQueue {
-            guard let db = self.db else { throw DatabaseError.notConnected }
-            try Self.exec("BEGIN", on: db)
+    @discardableResult
+    public func executeTransaction(_ steps: [TransactionStep]) async throws -> [Int?] {
+        guard !steps.isEmpty else { return [] }
+        return try await onDatabase { db in
+            let nested = sqlite3_get_autocommit(db) == 0
+            try Self.exec(nested ? "SAVEPOINT tessera_edit" : "BEGIN", on: db)
             do {
-                for statement in statements {
-                    try Self.exec(statement, on: db)
+                var counts: [Int?] = []
+                for step in steps {
+                    try Self.exec(step.sql, on: db)
+                    let count = Int(sqlite3_changes64(db))
+                    if let expected = step.expectedRows, count > expected {
+                        throw DatabaseError.tooManyRows(expected: expected, actual: count, statement: step.sql)
+                    }
+                    counts.append(count)
                 }
-                try Self.exec("COMMIT", on: db)
+                try Self.exec(nested ? "RELEASE tessera_edit" : "COMMIT", on: db)
+                return counts
             } catch {
-                try? Self.exec("ROLLBACK", on: db)
+                sqlite3_progress_handler(db, 0, nil, nil)   // a cancelled run still has to roll back
+                try? Self.exec(nested ? "ROLLBACK TO tessera_edit; RELEASE tessera_edit" : "ROLLBACK", on: db)
                 throw error
             }
         }
@@ -213,7 +250,9 @@ public final class SQLiteDriver: DatabaseDriver, @unchecked Sendable {
                         }
                         if let maxRows, statementRows.count >= maxRows {
                             statementTruncated = true
-                            continue   // keep stepping (side effects), stop collecting
+                            // A statement that writes has to run to its end.
+                            if sqlite3_stmt_readonly(statement) != 0 { break stepping }
+                            continue
                         }
                         statementRows.append((0..<columnCount).map { cell(statement, Int32($0)) })
                     case SQLITE_DONE:
@@ -249,10 +288,14 @@ public final class SQLiteDriver: DatabaseDriver, @unchecked Sendable {
         case SQLITE_NULL:
             return .null
         case SQLITE_BLOB:
-            return Cell("<blob \(sqlite3_column_bytes(statement, index)) bytes>")
+            let bytes = UnsafeRawBufferPointer(start: sqlite3_column_blob(statement, index),
+                                               count: Int(sqlite3_column_bytes(statement, index)))
+            return Cell(BinaryText.hex(bytes))
         default:
+            // By length: text can hold a NUL.
             guard let text = sqlite3_column_text(statement, index) else { return .null }
-            return Cell(String(cString: text))
+            let bytes = UnsafeBufferPointer(start: text, count: Int(sqlite3_column_bytes(statement, index)))
+            return Cell(String(decoding: bytes, as: UTF8.self))
         }
     }
 
@@ -416,6 +459,26 @@ public final class SQLiteDriver: DatabaseDriver, @unchecked Sendable {
 
     /// Runs `work` on the serial database queue without blocking the caller's
     /// cooperative thread.
+    /// Runs `work` against the open database, stopping it when the task is cancelled.
+    private func onDatabase<T: Sendable>(
+        _ work: @escaping @Sendable (OpaquePointer) throws -> T
+    ) async throws -> T {
+        let run = SQLiteRun()
+        return try await withTaskCancellationHandler {
+            try await onQueue {
+                guard let db = self.db else { throw DatabaseError.notConnected }
+                guard !run.isCancelled else { throw DatabaseError.cancelled }
+                sqlite3_progress_handler(db, 10_000, { context in
+                    Unmanaged<SQLiteRun>.fromOpaque(context!).takeUnretainedValue().isCancelled ? 1 : 0
+                }, Unmanaged.passUnretained(run).toOpaque())
+                defer { sqlite3_progress_handler(db, 0, nil, nil) }
+                return try withExtendedLifetime(run) { try work(db) }
+            }
+        } onCancel: {
+            run.cancel()
+        }
+    }
+
     private func onQueue<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {

@@ -7,6 +7,8 @@ import Foundation
 /// exhaustive switch is a virtue: adding an engine makes the compiler walk you
 /// through them.
 public protocol SQLDialect: Sendable {
+    /// How strings, quoted names and comments are written — what every scan needs.
+    var syntax: SQLSyntax { get }
     /// Quotes one identifier so mixed-case / reserved names survive.
     func quote(_ identifier: String) -> String
     /// Whether `identifier` can appear unquoted (dialects disagree on what's
@@ -32,12 +34,28 @@ public protocol SQLDialect: Sendable {
     var completionKeywords: [String] { get }
     /// Words that must be quoted when used as identifiers.
     var reservedWords: Set<String> { get }
+    /// The literal for a displayed value of a type that is neither a string nor a plain
+    /// number in this engine (binary data), or nil to treat it as one of those.
+    func specialLiteral(_ displayed: String, typeName: String) -> String?
+    /// `column` in a form that compares equal to its displayed value, for types that
+    /// have no equality of their own.
+    func comparable(_ column: String, typeName: String) -> String
 }
 
 public extension SQLDialect {
+    func specialLiteral(_ displayed: String, typeName: String) -> String? { nil }
+    func comparable(_ column: String, typeName: String) -> String { column }
+
     /// Quotes only when needed — for generated SQL meant to read naturally.
     func quoteIfNeeded(_ identifier: String) -> String {
         needsQuoting(identifier) ? quote(identifier) : identifier
+    }
+
+    /// `value` as a string literal that reads back as exactly `value`.
+    func stringLiteral(_ value: String) -> String {
+        var escaped = value
+        if syntax.backslashEscapes { escaped = escaped.replacingOccurrences(of: "\\", with: "\\\\") }
+        return "'" + escaped.replacingOccurrences(of: "'", with: "''") + "'"
     }
 }
 
@@ -61,6 +79,17 @@ public extension DatabaseKind {
         case .redis: RedisDialect()
         }
     }
+
+    /// The dialect of one live server, whose settings can change how strings are read.
+    func dialect(syntax: SQLSyntax?) -> any SQLDialect {
+        guard let syntax else { return dialect }
+        return switch self {
+        case .postgres: PostgresDialect(syntax: syntax)
+        case .mysql: MySQLDialect(syntax: syntax)
+        case .mariadb: MariaDBDialect(syntax: syntax)
+        case .sqlite, .redis: dialect
+        }
+    }
 }
 
 /// Redis speaks commands, not SQL — this dialect exists so `DatabaseKind.dialect`
@@ -68,6 +97,7 @@ public extension DatabaseKind {
 /// unquoted and no SQL-shaped feature (EXPLAIN, database listing) is offered.
 public struct RedisDialect: SQLDialect {
     public init() {}
+    public var syntax: SQLSyntax { SQLSyntax() }
     public func quote(_ identifier: String) -> String { identifier }
     public func needsQuoting(_ identifier: String) -> Bool { false }
     public var hasSchemaLayer: Bool { false }
@@ -93,6 +123,26 @@ private let commonReserved: Set<String> = [
     "CURRENT_TIME", "CAST", "TRUE", "FALSE",
 ]
 
+/// `0x0aff`, the way binary values are shown, as the `X'0aff'` both MySQL and SQLite read.
+private func hexLiteral(_ displayed: String) -> String? {
+    guard displayed.hasPrefix("0x") else { return nil }
+    let digits = displayed.utf8.dropFirst(2)
+    guard digits.count.isMultiple(of: 2), digits.allSatisfy({ byte in
+        (48...57).contains(byte) || (65...70).contains(byte) || (97...102).contains(byte)
+    }) else { return nil }
+    return "X'\(displayed.dropFirst(2))'"
+}
+
+private let mysqlBinaryTypes: Set<String> = [
+    "binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob", "geometry",
+]
+
+private func mysqlSpecialLiteral(_ displayed: String, typeName: String) -> String? {
+    let type = typeName.lowercased()
+    if type == "bit" { return SQLTypes.looksNumeric(displayed) ? displayed : nil }
+    return mysqlBinaryTypes.contains(type) ? hexLiteral(displayed) : nil
+}
+
 private func doubleQuote(_ identifier: String) -> String {
     "\"" + identifier.replacingOccurrences(of: "\"", with: "\"\"") + "\""
 }
@@ -104,7 +154,12 @@ private func backtick(_ identifier: String) -> String {
 // MARK: - PostgreSQL
 
 public struct PostgresDialect: SQLDialect {
-    public init() {}
+    public let syntax: SQLSyntax
+    public init(syntax: SQLSyntax = .postgres) { self.syntax = syntax }
+
+    public func comparable(_ column: String, typeName: String) -> String {
+        ["json", "xml", "point", "polygon"].contains(typeName.lowercased()) ? "\(column)::text" : column
+    }
 
     public func quote(_ identifier: String) -> String { doubleQuote(identifier) }
 
@@ -148,7 +203,16 @@ public struct PostgresDialect: SQLDialect {
 // MARK: - MySQL
 
 public struct MySQLDialect: SQLDialect {
-    public init() {}
+    public let syntax: SQLSyntax
+    public init(syntax: SQLSyntax = .mysql) { self.syntax = syntax }
+
+    public func comparable(_ column: String, typeName: String) -> String {
+        typeName.lowercased() == "json" ? "CAST(\(column) AS CHAR)" : column
+    }
+
+    public func specialLiteral(_ displayed: String, typeName: String) -> String? {
+        mysqlSpecialLiteral(displayed, typeName: typeName)
+    }
 
     public func quote(_ identifier: String) -> String { backtick(identifier) }
 
@@ -200,7 +264,12 @@ public struct MySQLDialect: SQLDialect {
 
 public struct MariaDBDialect: SQLDialect {
     private let base = MySQLDialect()
-    public init() {}
+    public let syntax: SQLSyntax
+    public init(syntax: SQLSyntax = .mariadb) { self.syntax = syntax }
+
+    public func specialLiteral(_ displayed: String, typeName: String) -> String? {
+        mysqlSpecialLiteral(displayed, typeName: typeName)
+    }
 
     public func quote(_ identifier: String) -> String { base.quote(identifier) }
     public func needsQuoting(_ identifier: String) -> Bool {
@@ -232,6 +301,11 @@ public struct MariaDBDialect: SQLDialect {
 
 public struct SQLiteDialect: SQLDialect {
     public init() {}
+    public var syntax: SQLSyntax { .sqlite }
+
+    public func specialLiteral(_ displayed: String, typeName: String) -> String? {
+        typeName.lowercased().contains("blob") ? hexLiteral(displayed) : nil
+    }
 
     public func quote(_ identifier: String) -> String { doubleQuote(identifier) }
 

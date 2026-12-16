@@ -63,10 +63,10 @@ private actor FakeSource: MCPDataSource {
 
 final class MCPServiceTests: XCTestCase {
 
-    private let writable = MCPConnectionInfo(name: "staging", engine: "PostgreSQL",
+    private let writable = MCPConnectionInfo(name: "staging", engine: "postgres",
                                              database: "shop", canWrite: true, isConnected: true)
     /// Exposed for reading only — MCP write permission withheld.
-    private let readOnly = MCPConnectionInfo(name: "prod", engine: "PostgreSQL",
+    private let readOnly = MCPConnectionInfo(name: "prod", engine: "postgres",
                                              database: "shop", canWrite: false, isConnected: true)
 
     private func call(_ service: MCPService, tool: String, _ arguments: [String: Any]) async throws -> (text: String, isError: Bool) {

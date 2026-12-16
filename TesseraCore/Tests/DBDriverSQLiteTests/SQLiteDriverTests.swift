@@ -180,12 +180,122 @@ final class SQLiteDriverTests: XCTestCase {
             try await driver!.execute(slow)
         }
         try await Task.sleep(for: .milliseconds(100))
-        await driver.cancelRunningQuery()
+        running.cancel()
         do {
             _ = try await running.value
             XCTFail("query should have been cancelled")
         } catch let error as DatabaseError {
             XCTAssertEqual(error, .cancelled)
+        }
+    }
+
+    /// The driver serves several tabs; stopping one must not stop another.
+    func testCancellingAWaitingQueryLeavesTheRunningOneAlone() async throws {
+        let slow = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000) SELECT count(*) FROM c"
+        let running = Task { [driver] in try await driver!.execute(slow) }
+        try await Task.sleep(for: .milliseconds(20))
+        let waiting = Task { [driver] in try await driver!.execute("SELECT 1") }
+        waiting.cancel()
+        let count = try await running.value
+        XCTAssertEqual(count.rows, [[Cell("1000000")]])
+        do {
+            _ = try await waiting.value
+            XCTFail("expected a cancellation")
+        } catch DatabaseError.cancelled {}
+    }
+
+    // MARK: Sessions
+
+    private func names(_ driver: any DatabaseDriver) async throws -> [String?] {
+        try await driver.execute("SELECT name FROM t ORDER BY id", maxRows: nil).rows.map { $0[0].text }
+    }
+
+    private func seedSession() async throws {
+        _ = try await driver.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+        _ = try await driver.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b')")
+    }
+
+    func testTransactionBelongsToItsOwnSession() async throws {
+        try await seedSession()
+        let console = try await driver.dedicatedSession(readOnly: false)
+        _ = try await console.execute("BEGIN", maxRows: nil)
+        _ = try await console.execute("UPDATE t SET name = 'mine' WHERE id = 1", maxRows: nil)
+        let open = await console.transactionState()
+        XCTAssertEqual(open, .open)
+        let others = await driver.transactionState()
+        XCTAssertEqual(others, .none)
+        do {
+            try await console.executeTransaction([TransactionStep(sql: "DELETE FROM t", expectedRows: 1)])
+            XCTFail("expected a refusal")
+        } catch DatabaseError.tooManyRows {}
+        let counts = try await console.executeTransaction([
+            TransactionStep(sql: "UPDATE t SET name = 'second' WHERE id = 2", expectedRows: 1)])
+        XCTAssertEqual(counts, [1])
+        let inside = try await names(console)
+        XCTAssertEqual(inside, ["mine", "second"])
+        _ = try await console.execute("ROLLBACK", maxRows: nil)
+        let after = try await names(driver)
+        XCTAssertEqual(after, ["a", "b"])
+        await console.close()
+    }
+
+    func testReadOnlySessionCannotWrite() async throws {
+        try await seedSession()
+        let session = try await driver.dedicatedSession(readOnly: true)
+        do {
+            _ = try await session.execute("DELETE FROM t", maxRows: nil)
+            XCTFail("expected a refusal")
+        } catch DatabaseError.queryFailed {}
+        let after = try await names(session)
+        XCTAssertEqual(after, ["a", "b"])
+        await session.close()
+    }
+
+    func testInMemoryDatabaseIsSharedWithItsSessions() async throws {
+        let memory = SQLiteDriver()
+        try await memory.connect(
+            profile: ConnectionProfile(name: "m", kind: .sqlite, host: "", port: 0, database: ":memory:", username: ""),
+            secrets: Secrets(), endpoint: NetworkEndpoint(host: "", port: 0))
+        _ = try await memory.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+        _ = try await memory.execute("INSERT INTO t VALUES (1, 'a')")
+        let console = try await memory.dedicatedSession(readOnly: false)
+        let seen = try await names(console)
+        XCTAssertEqual(seen, ["a"])
+        await console.close()
+        await memory.close()
+    }
+
+    // MARK: Values
+
+    func testBlobsAndTextWithNULCharacters() async throws {
+        _ = try await driver.execute("CREATE TABLE b (raw BLOB, note TEXT)")
+        _ = try await driver.execute("INSERT INTO b VALUES (X'00FF', 'a' || char(0) || 'b'), (X'', NULL)")
+        let result = try await driver.execute("SELECT raw, note FROM b")
+        XCTAssertEqual(result.rows, [[Cell("0x00ff"), Cell("a\u{0}b")], [Cell("0x"), .null]])
+        let literal = SQLTypes.literal("0x00ff", typeName: result.columns[0].typeName, dialect: SQLiteDialect())
+        let found = try await driver.execute("SELECT count(*) FROM b WHERE raw = \(literal)")
+        XCTAssertEqual(found.rows, [[Cell("1")]])
+    }
+
+    func testRowCapStopsAReadButNotAWrite() async throws {
+        let endless = "WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s) SELECT n FROM s"
+        let capped = try await driver.execute(endless, maxRows: 5)
+        XCTAssertEqual(capped.rows.count, 5)
+        XCTAssertTrue(capped.isTruncated)
+        _ = try await driver.execute("CREATE TABLE w (n INTEGER)")
+        let write = try await driver.execute("INSERT INTO w SELECT n FROM (\(endless) LIMIT 500) RETURNING n", maxRows: 5)
+        XCTAssertTrue(write.isTruncated)
+        let count = try await driver.execute("SELECT count(*) FROM w")
+        XCTAssertEqual(count.rows, [[Cell("500")]])
+    }
+
+    func testRecognizesADatabaseFile() throws {
+        let path = NSTemporaryDirectory() + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        XCTAssertFalse(SQLiteDriver.isDatabase(atPath: path))
+        for (content, expected) in [("", true), ("SQLite format 3\0…", true), ("id,name\n", false), ("PK", false)] {
+            try Data(content.utf8).write(to: URL(fileURLWithPath: path))
+            XCTAssertEqual(SQLiteDriver.isDatabase(atPath: path), expected, content)
         }
     }
 }

@@ -132,7 +132,10 @@ public struct MCPService: Sendable {
             let table = try string(arguments, "table")
             let schema = arguments["schema"]?.stringValue
             let limit = arguments["limit"]?.intValue ?? 20
-            let engine = DatabaseKind(rawValue: info.engine.lowercased()) ?? .postgres
+            let engine = try engine(of: info)
+            guard !engine.isKeyValue else {
+                throw MCPToolError("Redis has no tables to sample — read keys with run_query (e.g. SCAN 0, GET key).")
+            }
             let target = SchemaDDL.qualified(schema: schema, table: table, for: engine)
             let sql = "SELECT * FROM \(target) LIMIT \(max(1, limit))"
             return try encodeJSON(await source.runReadQuery(connection: connection, sql: sql, limit: limit))
@@ -141,19 +144,22 @@ public struct MCPService: Sendable {
             let connection = try string(arguments, "connection")
             let info = try await requireConnection(connection)
             let sql = try string(arguments, "sql")
+            let engine = try engine(of: info)
+            guard engine.consolePipeline.supportsExplain else {
+                throw MCPToolError("\(engine.displayName) has no query plans.")
+            }
             // Guard the inner statement, then explain it — EXPLAIN alone never writes.
-            let (statement, access) = try MCPSQLPolicy.classify(sql)
+            let (statement, access) = try MCPSQLPolicy.classify(sql, engine: engine)
             guard access == .readOnly else {
                 throw MCPToolError("Only read-only statements can be explained over MCP.")
             }
             // SHOW/DESCRIBE are read-only but cannot be EXPLAINed — building
             // "EXPLAIN SHOW …" would just produce a syntax error at the server.
-            guard statement.range(of: "^\\s*(SELECT|WITH|TABLE|VALUES)\\b",
-                                  options: [.regularExpression, .caseInsensitive]) != nil else {
+            guard ["SELECT", "WITH", "TABLE", "VALUES"].contains(
+                SQLText.leadingKeyword(statement, syntax: engine.dialect.syntax)) else {
                 throw MCPToolError("Only SELECT-style statements can be explained.")
             }
-            let dialect = (DatabaseKind(rawValue: info.engine.lowercased()) ?? .postgres).dialect
-            let prefix = dialect.explainPrefix(analyze: false).prefix
+            let prefix = engine.dialect.explainPrefix(analyze: false).prefix
             return try encodeJSON(await source.runReadQuery(connection: connection,
                                                             sql: prefix + statement, limit: nil))
 
@@ -162,11 +168,11 @@ public struct MCPService: Sendable {
 
         case "export_result":
             let connection = try string(arguments, "connection")
-            try await requireConnection(connection)
+            let info = try await requireConnection(connection)
             let sql = try string(arguments, "sql")
             // Exporting must never be a way to smuggle a write past the approval that
             // run_query would demand, so only read-only statements are accepted.
-            let (statement, access) = try MCPSQLPolicy.classify(sql)
+            let (statement, access) = try MCPSQLPolicy.classify(sql, engine: engine(of: info))
             guard access == .readOnly else {
                 throw MCPToolError("Only read-only statements can be exported.")
             }
@@ -298,7 +304,7 @@ public struct MCPService: Sendable {
         let connection = try string(arguments, "connection")
         let info = try await requireConnection(connection)
         let sql = try string(arguments, "sql")
-        let (statement, access) = try MCPSQLPolicy.classify(sql)
+        let (statement, access) = try MCPSQLPolicy.classify(sql, engine: engine(of: info))
 
         switch access {
         case .readOnly:
@@ -316,6 +322,14 @@ public struct MCPService: Sendable {
     }
 
     // MARK: Helpers
+
+    /// An engine this build doesn't know can't be classified safely, so it's refused.
+    private func engine(of info: MCPConnectionInfo) throws -> DatabaseKind {
+        guard let engine = DatabaseKind(rawValue: info.engine.lowercased()) else {
+            throw MCPToolError("Unknown engine “\(info.engine)”.")
+        }
+        return engine
+    }
 
     @discardableResult
     private func requireConnection(_ name: String) async throws -> MCPConnectionInfo {
@@ -349,8 +363,7 @@ public struct MCPService: Sendable {
         if case .string(let message) = payload {
             text = message
         } else {
-            text = (try? String(data: JSONEncoder().encode(payload), encoding: .utf8)) as? String
-                ?? "{}"
+            text = (try? JSONEncoder().encode(payload)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
         }
         return .object([
             "content": .array([.object(["type": .string("text"), "text": .string(text)])]),

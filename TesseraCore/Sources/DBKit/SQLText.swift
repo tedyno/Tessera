@@ -3,11 +3,11 @@ import Foundation
 /// Pure text helpers for the SQL editor and data-view filter, kept in the core so
 /// they can be unit-tested (the AppKit editors that use them can't be).
 public enum SQLText {
-    /// True when the end of `prefix` sits inside an unclosed single-quoted string
-    /// literal (odd number of `'`). Used to suppress autocomplete inside values,
-    /// so typing `'Li%'` isn't turned into `LIKE`.
-    public static func isInsideStringLiteral(_ prefix: String) -> Bool {
-        prefix.reduce(0) { $1 == "'" ? $0 + 1 : $0 } % 2 == 1
+    /// True when the end of `prefix` sits inside an unclosed string literal. Used to
+    /// suppress autocomplete inside values, so typing `'Li%'` isn't turned into `LIKE`.
+    public static func isInsideStringLiteral(_ prefix: String, syntax: SQLSyntax) -> Bool {
+        guard let last = SQLTokens(prefix, syntax: syntax).tokens.last else { return false }
+        return last.kind == .string && !last.isClosed
     }
 
     /// True when `replacement` differs from `existing` only by letter case — the
@@ -25,86 +25,102 @@ public enum SQLText {
         return pool.filter { $0.lowercased().hasPrefix(lower) && $0.lowercased() != lower }
     }
 
-    /// Blanks the contents of string literals and comments (length preserved) so
-    /// keyword matching can't be fooled by text inside them.
-    public static func maskLiteralsAndComments(_ text: String) -> String {
-        var output = ""
-        output.reserveCapacity(text.count)
-        let characters = Array(text)
-        var index = 0
-        while index < characters.count {
-            let character = characters[index]
-            let next: Character? = index + 1 < characters.count ? characters[index + 1] : nil
-
-            if character == "-", next == "-" {                    // -- line comment
-                while index < characters.count, characters[index] != "\n" {
-                    output.append(" "); index += 1
-                }
+    /// Blanks comments and the contents of string literals, so pattern matching can't
+    /// be fooled by text inside them. Every string delimiter reads as `'` in the copy,
+    /// whatever the original used. The copy has as many `Character`s as the original,
+    /// so indices into `Array(text)` carry over.
+    public static func maskLiteralsAndComments(_ text: String, syntax: SQLSyntax) -> String {
+        let tokens = SQLTokens(text, syntax: syntax).tokens
+        var output: String = ""
+        output.reserveCapacity(text.utf8.count)
+        var next = 0
+        var offset = 0
+        for character in text {
+            let position = offset
+            offset += character.utf16.count
+            while next < tokens.count, tokens[next].range.upperBound <= position { next += 1 }
+            guard next < tokens.count, tokens[next].range.contains(position) else {
+                output.append(character)
                 continue
             }
-            if character == "/", next == "*" {                    // /* block comment */
-                output.append(" "); output.append(" "); index += 2
-                while index < characters.count,
-                      !(characters[index] == "*" && index + 1 < characters.count && characters[index + 1] == "/") {
-                    output.append(" "); index += 1
-                }
-                if index < characters.count { output.append(" "); output.append(" "); index += 2 }
-                continue
+            let token = tokens[next]
+            let isDelimiter = position == token.range.lowerBound
+                || (token.isClosed && position == token.range.upperBound - 1)
+            switch token.kind {
+            case .comment, .executableCommentMark, .delimiterCommand:
+                output.append(" ")
+            case .string:
+                output.append(isDelimiter ? "'" : " ")
+            default:
+                output.append(character)
             }
-            if character == "'" {                                  // 'string literal'
-                output.append(character); index += 1
-                while index < characters.count {
-                    if characters[index] == "'" { output.append("'"); index += 1; break }
-                    output.append(" "); index += 1
-                }
-                continue
-            }
-            output.append(character); index += 1
         }
         return output
     }
 
-    /// A plain `INSERT`/`UPDATE`/`DELETE` (no `RETURNING`): a data-modifying command
-    /// whose only result is an affected-row count, not a row set. Lets a driver take
-    /// the metadata path to report "N rows affected".
-    public static func isDML(_ sql: String) -> Bool {
-        if sql.range(of: #"(?i)\breturning\b"#, options: .regularExpression) != nil { return false }
-        switch leadingKeyword(sql) {
-        case "INSERT", "UPDATE", "DELETE": return true
-        default: return false
+    /// `maskLiteralsAndComments` for code that counts in UTF-16 offsets.
+    static func maskedUTF16(_ text: String, syntax: SQLSyntax) -> String {
+        let source = SQLTokens(text, syntax: syntax)
+        var units = source.units
+        for token in source.tokens where !token.isCode || token.kind == .string {
+            guard token.kind != .terminator else { continue }
+            for index in token.range { units[index] = 32 }
         }
+        return String(decoding: units, as: UTF16.self)
     }
 
-    /// Whether `sql` produces a result set (a SELECT and its relatives), so a
-    /// zero-row run should still show grid headers / a "No results" state rather than
-    /// a command's "Executed" banner. A `RETURNING` clause makes an otherwise-DML
-    /// statement row-returning. Used by drivers that can't see the column list of a
-    /// zero-row result (MySQL) to record the intent anyway.
-    public static func returnsRows(_ sql: String) -> Bool {
-        if sql.range(of: #"(?i)\breturning\b"#, options: .regularExpression) != nil { return true }
-        switch leadingKeyword(sql) {
-        case "SELECT", "WITH", "VALUES", "TABLE", "SHOW", "DESCRIBE", "DESC",
-             "EXPLAIN", "PRAGMA", "CALL":
-            return true
-        default:
-            return false
-        }
+    private static let dml: Set<String> = ["INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE"]
+    private static let mainVerbs = dml.union(["SELECT", "VALUES", "TABLE"])
+
+    /// What a statement does: its first keyword, or for `WITH …` the verb the CTEs
+    /// lead up to. Comments and opening parentheses are skipped.
+    static func verb(of code: [SQLCodeToken]) -> String {
+        guard let first = code.first(where: { !$0.isSymbol("(") }), first.kind == .word else { return "" }
+        guard first.keyword == "WITH" else { return first.keyword }
+        return code.first { $0.kind == .word && $0.depth == first.depth && mainVerbs.contains($0.keyword) }?
+            .keyword ?? "WITH"
     }
 
-    /// The first SQL keyword, skipping leading whitespace and `--` / `/* */` comments.
-    public static func leadingKeyword(_ sql: String) -> String {
-        var s = Substring(sql)
-        while true {
-            s = s.drop(while: \.isWhitespace)
-            if s.hasPrefix("--") { s = s.drop(while: { $0 != "\n" }); continue }
-            if s.hasPrefix("/*") {
-                guard let range = s.range(of: "*/") else { break }
-                s = s[range.upperBound...]
-                continue
-            }
-            break
-        }
-        return String(s.prefix(while: { $0.isLetter })).uppercased()
+    /// `RETURNING` on the statement itself, not on a CTE inside it.
+    private static func hasReturning(_ code: [SQLCodeToken]) -> Bool {
+        code.contains { $0.depth == 0 && $0.isWord("RETURNING") }
+    }
+
+    /// An `INSERT`/`UPDATE`/`DELETE` (no `RETURNING`): a data-modifying command whose
+    /// only result is an affected-row count, not a row set. Lets a driver take the
+    /// metadata path to report "N rows affected".
+    public static func isDML(_ sql: String, syntax: SQLSyntax) -> Bool {
+        let code = SQLTokens(sql, syntax: syntax).code()
+        return dml.contains(verb(of: code)) && !hasReturning(code)
+    }
+
+    /// `sql` up to its last token of code, without a closing `;` or comment.
+    public static func withoutTerminator(_ sql: String, syntax: SQLSyntax) -> String {
+        let source = SQLTokens(sql, syntax: syntax)
+        return source.code().last.map { source.text(0..<$0.range.upperBound) } ?? sql
+    }
+
+    /// Whether running `sql` can change what the schema tree shows.
+    public static func changesSchema(_ sql: String, syntax: SQLSyntax) -> Bool {
+        ["CREATE", "DROP", "ALTER", "RENAME"].contains(leadingKeyword(sql, syntax: syntax))
+    }
+
+    /// `text` with `statement` replaced, or nil when it isn't there exactly once — then
+    /// there's no telling which occurrence is meant.
+    public static func replacing(_ statement: String, with replacement: String, in text: String) -> String? {
+        let parts = text.components(separatedBy: statement)
+        return statement.isEmpty || parts.count != 2 ? nil : parts.joined(separator: replacement)
+    }
+
+    /// A statement whose verb returns rows: `SELECT`, `VALUES`, `TABLE`, also behind `WITH`.
+    public static func isRead(_ sql: String, syntax: SQLSyntax) -> Bool {
+        ["SELECT", "VALUES", "TABLE"].contains(verb(of: SQLTokens(sql, syntax: syntax).code()))
+    }
+
+    /// The first SQL keyword, skipping whitespace, comments and opening parentheses.
+    public static func leadingKeyword(_ sql: String, syntax: SQLSyntax) -> String {
+        let code = SQLTokens(sql, syntax: syntax).code()
+        return code.first { !$0.isSymbol("(") }?.keyword ?? ""
     }
 
     /// The range (UTF-16) of the identifier word ending at `caret` — the run of

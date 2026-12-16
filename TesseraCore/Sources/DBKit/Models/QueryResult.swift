@@ -5,11 +5,23 @@ public struct ColumnDescriptor: Sendable, Hashable {
     public var name: String
     /// Display name of the DB type (e.g. `int8`, `text`, `numeric`).
     public var typeName: String
+    /// The table the server says this column was read from, nil for an expression or
+    /// when the engine doesn't tell.
+    public var origin: ColumnOrigin?
 
-    public init(name: String, typeName: String) {
+    public init(name: String, typeName: String, origin: ColumnOrigin? = nil) {
         self.name = name
         self.typeName = typeName
+        self.origin = origin
     }
+}
+
+/// A result column's source table, in the terms the server reported it.
+public enum ColumnOrigin: Sendable, Hashable {
+    /// PostgreSQL: matches `SchemaTable.serverID`.
+    case id(UInt32)
+    /// MySQL and MariaDB.
+    case name(schema: String, table: String)
 }
 
 /// A single result cell. The value is pre-rendered to text for cheap drawing;

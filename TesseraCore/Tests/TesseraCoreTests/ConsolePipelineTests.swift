@@ -92,6 +92,19 @@ final class ConsolePipelineTests: XCTestCase {
                        "SET status active")
     }
 
+    func testMayWrite() {
+        for statement in ["DELETE FROM t WHERE id = 1", "CREATE TABLE t (id int)", "CALL p()",
+                          "WITH d AS (DELETE FROM t RETURNING 1) SELECT * FROM d"] {
+            XCTAssertTrue(sql.mayWrite(statement), statement)
+        }
+        for statement in ["SELECT 1", "EXPLAIN SELECT 1", "BEGIN", "ROLLBACK", "SET search_path = a"] {
+            XCTAssertFalse(sql.mayWrite(statement), statement)
+        }
+        XCTAssertTrue(redis.mayWrite("DEL a"))
+        XCTAssertFalse(redis.mayWrite("GET a"))
+        XCTAssertFalse(redis.mayWrite("SELECT 2"))
+    }
+
     func testExplainCapability() {
         XCTAssertTrue(sql.supportsExplain)
         XCTAssertFalse(redis.supportsExplain)
@@ -105,22 +118,22 @@ final class QueryParametersTests: XCTestCase {
         SELECT ':not_me', "a:b", x::int -- :nor_me
         FROM t WHERE a = :first AND b = :second AND c = :first
         """
-        XCTAssertEqual(QueryParameters.names(in: sql), ["first", "second"])
+        XCTAssertEqual(QueryParameters.names(in: sql, syntax: .postgres), ["first", "second"])
     }
 
     func testSubstituteLiteralRules() {
-        XCTAssertEqual(QueryParameters.literal(for: ""), "NULL")
-        XCTAssertEqual(QueryParameters.literal(for: "null"), "NULL")
-        XCTAssertEqual(QueryParameters.literal(for: "42.5"), "42.5")
-        XCTAssertEqual(QueryParameters.literal(for: "-1e3"), "-1e3")
-        XCTAssertEqual(QueryParameters.literal(for: "abc"), "'abc'")
-        XCTAssertEqual(QueryParameters.literal(for: "it's"), "'it''s'")
-        XCTAssertEqual(QueryParameters.literal(for: #"a\b"#, backslashEscapes: true),
+        XCTAssertEqual(QueryParameters.literal(for: "", dialect: PostgresDialect()), "NULL")
+        XCTAssertEqual(QueryParameters.literal(for: "null", dialect: PostgresDialect()), "NULL")
+        XCTAssertEqual(QueryParameters.literal(for: "42.5", dialect: PostgresDialect()), "42.5")
+        XCTAssertEqual(QueryParameters.literal(for: "-1e3", dialect: PostgresDialect()), "-1e3")
+        XCTAssertEqual(QueryParameters.literal(for: "abc", dialect: PostgresDialect()), "'abc'")
+        XCTAssertEqual(QueryParameters.literal(for: "it's", dialect: PostgresDialect()), "'it''s'")
+        XCTAssertEqual(QueryParameters.literal(for: #"a\b"#, dialect: MySQLDialect()),
                        #"'a\\b'"#)
     }
 
     func testMySQLBackslashInsideStringDoesNotEndLiteral() {
         let sql = #"SELECT 'it\'s fine' WHERE x = :param"#
-        XCTAssertEqual(QueryParameters.names(in: sql, backslashEscapes: true), ["param"])
+        XCTAssertEqual(QueryParameters.names(in: sql, syntax: .mysql), ["param"])
     }
 }

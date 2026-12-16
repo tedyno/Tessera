@@ -46,9 +46,9 @@ public enum SQLAutoQuote {
 
     /// `sql` with bare compared values quoted. Works on a WHERE fragment and on a
     /// full statement alike; `scope` decides how strict the candidate rules are.
-    public static func quoted(_ sql: String, scope: Scope) -> String {
+    public static func quoted(_ sql: String, scope: Scope, dialect: any SQLDialect) -> String {
         guard !scope.columnTypes.isEmpty else { return sql }
-        let masked = SQLText.maskLiteralsAndComments(sql)
+        let masked = SQLText.maskLiteralsAndComments(sql, syntax: dialect.syntax)
         let chars = Array(sql)
         let maskedChars = Array(masked)
         var edits: [(range: Range<Int>, replacement: String)] = []
@@ -63,12 +63,12 @@ public enum SQLAutoQuote {
             let op = String(maskedChars[opRange]).uppercased()
             if op.hasSuffix("IN") {
                 edits += inListEdits(from: opRange.upperBound, chars: chars,
-                                     masked: maskedChars, scope: scope)
+                                     masked: maskedChars, scope: scope, dialect: dialect)
             } else if op.hasSuffix("BETWEEN") {
                 edits += betweenEdits(from: opRange.upperBound, chars: chars,
-                                      masked: maskedChars, scope: scope)
+                                      masked: maskedChars, scope: scope, dialect: dialect)
             } else if let edit = spanEdit(from: opRange.upperBound, chars: chars,
-                                          masked: maskedChars, scope: scope) {
+                                          masked: maskedChars, scope: scope, dialect: dialect) {
                 edits.append(edit)
             }
         }
@@ -138,6 +138,15 @@ public enum SQLAutoQuote {
         c.isLetter || c.isNumber || c == "_" || c == "$"
     }
 
+    /// `first || last`, `price * qty`, `` `email` `` — a filter value that is SQL after
+    /// all. Looser than `mayBeExpression`: a lone word is still taken for text.
+    private static func combinesColumns(_ value: String, scope: Scope) -> Bool {
+        if value.contains("`") { return true }
+        guard ["||", "::", "+", "*"].contains(where: value.contains) else { return false }
+        return value.split(whereSeparator: { !isIdentifierChar($0) })
+            .contains { scope.identifiers.contains($0.lowercased()) }
+    }
+
     /// Whether a statement's value may be an expression the server understands.
     private static func mayBeExpression(_ value: String, scope: Scope) -> Bool {
         // Any quoted identifier except a lone `"John"`, which is judged by its name.
@@ -195,7 +204,8 @@ public enum SQLAutoQuote {
 
     /// The quoting edit for the span, or nil when the value must be left alone.
     private static func edit(for span: Range<Int>, chars: [Character],
-                             masked: [Character], scope: Scope) -> (Range<Int>, String)? {
+                             masked: [Character], scope: Scope,
+                             dialect: any SQLDialect) -> (Range<Int>, String)? {
         // A masked quote means part of the span is already a string literal.
         guard !masked[span].contains("'") else { return nil }
         let value = String(chars[span])
@@ -204,7 +214,8 @@ public enum SQLAutoQuote {
         if value.range(of: #"^[0-9]+(\.[0-9]+)?$"#, options: .regularExpression) != nil {
             return nil                                                 // plain number
         }
-        if scope.isStatement, mayBeExpression(value, scope: scope) { return nil }
+        if scope.isStatement ? mayBeExpression(value, scope: scope)
+            : combinesColumns(value, scope: scope) { return nil }
         let firstWord = value.prefix(while: { isIdentifierChar($0) })
         if valueKeywords.contains(firstWord.uppercased()) { return nil }
         if value.range(of: #"^[A-Za-z_][\w$]*\s*\("#, options: .regularExpression) != nil {
@@ -226,23 +237,23 @@ public enum SQLAutoQuote {
            !value.dropFirst().dropLast().contains("\"") {
             let inner = String(value.dropFirst().dropLast())
             guard !scope.identifiers.contains(inner.lowercased()) else { return nil }
-            return (span, "'" + inner.replacingOccurrences(of: "'", with: "''") + "'")
+            return (span, dialect.stringLiteral(inner))
         }
-        return (span, "'" + value.replacingOccurrences(of: "'", with: "''") + "'")
+        return (span, dialect.stringLiteral(value))
     }
 
     private static func spanEdit(from: Int, chars: [Character], masked: [Character],
-                                 scope: Scope) -> (range: Range<Int>, replacement: String)? {
+                                 scope: Scope, dialect: any SQLDialect) -> (range: Range<Int>, replacement: String)? {
         guard let span = valueSpan(from: from, masked: masked) else { return nil }
-        return edit(for: span, chars: chars, masked: masked, scope: scope)
+        return edit(for: span, chars: chars, masked: masked, scope: scope, dialect: dialect)
     }
 
     /// `BETWEEN a AND b` — two spans joined by the operator's own AND.
     private static func betweenEdits(from: Int, chars: [Character], masked: [Character],
-                                     scope: Scope) -> [(range: Range<Int>, replacement: String)] {
+                                     scope: Scope, dialect: any SQLDialect) -> [(range: Range<Int>, replacement: String)] {
         guard let low = valueSpan(from: from, masked: masked) else { return [] }
         var edits: [(range: Range<Int>, replacement: String)] = []
-        if let edit = edit(for: low, chars: chars, masked: masked, scope: scope) {
+        if let edit = edit(for: low, chars: chars, masked: masked, scope: scope, dialect: dialect) {
             edits.append(edit)
         }
         // Step over the connecting AND, then take the upper bound's span.
@@ -252,7 +263,7 @@ public enum SQLAutoQuote {
         while i < masked.count, isIdentifierChar(masked[i]) { i += 1 }
         guard String(masked[word..<i]).uppercased() == "AND",
               let high = valueSpan(from: i, masked: masked) else { return edits }
-        if let edit = edit(for: high, chars: chars, masked: masked, scope: scope) {
+        if let edit = edit(for: high, chars: chars, masked: masked, scope: scope, dialect: dialect) {
             edits.append(edit)
         }
         return edits
@@ -261,7 +272,7 @@ public enum SQLAutoQuote {
     /// `IN (a, b, c)` — every top-level element is its own candidate. A subquery
     /// (`IN (SELECT …)`) is left untouched as a whole.
     private static func inListEdits(from: Int, chars: [Character], masked: [Character],
-                                    scope: Scope) -> [(range: Range<Int>, replacement: String)] {
+                                    scope: Scope, dialect: any SQLDialect) -> [(range: Range<Int>, replacement: String)] {
         var i = from
         while i < masked.count, masked[i].isWhitespace { i += 1 }
         guard i < masked.count, masked[i] == "(" else { return [] }
@@ -274,7 +285,7 @@ public enum SQLAutoQuote {
             while start < last, masked[start].isWhitespace { start += 1 }
             while last > start, masked[last - 1].isWhitespace { last -= 1 }
             guard start < last, masked[start] != "(" else { return }
-            if let edit = edit(for: start..<last, chars: chars, masked: masked, scope: scope) {
+            if let edit = edit(for: start..<last, chars: chars, masked: masked, scope: scope, dialect: dialect) {
                 edits.append(edit)
             }
         }

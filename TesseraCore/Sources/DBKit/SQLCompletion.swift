@@ -69,8 +69,9 @@ public struct SQLCompletionEngine {
 
     /// `engine` selects the dialect (keywords, quoting, schema layer); Postgres
     /// stands in until a connection is chosen.
-    public init(schema: DatabaseTree?, engine: DatabaseKind?) {
-        self.dialect = (engine ?? .postgres).dialect
+    /// `syntax` is how the connected server reads literals, when known.
+    public init(schema: DatabaseTree?, engine: DatabaseKind?, syntax: SQLSyntax? = nil) {
+        self.dialect = (engine ?? .postgres).dialect(syntax: syntax)
         var all: [TableInfo] = []
         var byLower: [String: TableInfo] = [:]
         var bySchema: [String: [TableInfo]] = [:]
@@ -106,7 +107,7 @@ public struct SQLCompletionEngine {
     public func complete(text: String, caret: Int, forced: Bool) -> (range: NSRange, items: [SQLCompletionItem]) {
         let ns = text as NSString
         guard caret > 0, caret <= ns.length,
-              !SQLText.isInsideStringLiteral(ns.substring(to: caret)) else {
+              !SQLText.isInsideStringLiteral(ns.substring(to: caret), syntax: dialect.syntax) else {
             return (NSRange(location: caret, length: 0), [])
         }
         let range = SQLText.identifierRange(in: text, caret: caret)
@@ -129,7 +130,7 @@ public struct SQLCompletionEngine {
         -> (range: NSRange, items: [SQLCompletionItem]) {
         let ns = text as NSString
         guard caret > 0, caret <= ns.length,
-              !SQLText.isInsideStringLiteral(ns.substring(to: caret)) else {
+              !SQLText.isInsideStringLiteral(ns.substring(to: caret), syntax: dialect.syntax) else {
             return (NSRange(location: caret, length: 0), [])
         }
         let range = SQLText.identifierRange(in: text, caret: caret)
@@ -175,7 +176,7 @@ public struct SQLCompletionEngine {
     /// Empty, so nothing gets quoted, for writes and when any source is unknown.
     public func statementScope(_ text: String) -> SQLAutoQuote.Scope {
         let empty = SQLAutoQuote.Scope(columnTypes: [:], identifiers: [], isStatement: true)
-        guard let sources = SQLTableSources.tables(in: text) else { return empty }
+        guard let sources = SQLTableSources.tables(in: text, syntax: dialect.syntax) else { return empty }
         var types: [String: String] = [:]
         var names = Set(statementContext(text).aliases.keys)
         for source in sources {
@@ -203,11 +204,13 @@ public struct SQLCompletionEngine {
                        caret: Int, excluding: NSRange) -> (text: String, caret: Int)? {
         guard from.lowercased() != to.lowercased() else { return nil }
         let ns = text as NSString
-        let scope = SQLStatements.statementNSRange(sql: text, utf16Cursor: caret)
+        let scope = SQLStatements.outline(of: text, syntax: dialect.syntax).range(at: caret)
             ?? NSRange(location: 0, length: ns.length)
-        let pattern = "\\b" + NSRegularExpression.escapedPattern(for: from) + "(?=\\.)"
+        // Not after a dot: `public.users.id` names the table through its schema.
+        let pattern = "(?<![.\\w$])" + NSRegularExpression.escapedPattern(for: from) + "(?=\\.)"
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
-        let targets = regex.matches(in: text, range: scope)
+        // Matched on a masked copy: `'users.csv'` is data, not a reference.
+        let targets = regex.matches(in: SQLText.maskedUTF16(text, syntax: dialect.syntax), range: scope)
             .map(\.range)
             .filter { NSIntersectionRange($0, excluding).length == 0 }
         guard !targets.isEmpty else { return nil }
@@ -228,11 +231,18 @@ public struct SQLCompletionEngine {
     /// alias whose token the caret is still on, so it doesn't fire mid-typing.
     public func pendingAliasRewrites(text: String, caret: Int) -> [SQLCompletionItem.Rename] {
         let ns = text as NSString
-        let scope = SQLStatements.statementNSRange(sql: text, utf16Cursor: caret)
+        let scope = SQLStatements.outline(of: text, syntax: dialect.syntax).range(at: caret)
             ?? NSRange(location: 0, length: ns.length)
-        return aliasDefinitions(in: text, scope: scope)
-            .filter { $0.alias.lowercased() != $0.table.lowercased() && caret != $0.end }
-            .map { SQLCompletionItem.Rename(from: $0.table, to: $0.alias) }
+        // A table used twice keeps its name valid in one place or the other, so which
+        // alias a reference meant can't be told.
+        let uses = Dictionary(grouping: tableUses(in: text, scope: scope)) { $0.table.lowercased() }
+        return uses.values.filter { $0.count == 1 }.flatMap { $0 }
+            .sorted { $0.end < $1.end }
+            .compactMap { use in
+                guard let alias = use.alias, alias.lowercased() != use.table.lowercased(),
+                      caret != use.end else { return nil }
+                return SQLCompletionItem.Rename(from: use.table, to: alias)
+            }
     }
 
     // MARK: Keyword pool
@@ -306,7 +316,8 @@ public struct SQLCompletionEngine {
         var seen: Set<String> = []
         var aliases: [String: TableInfo] = [:]
         let ns = text as NSString
-        Self.aliasRegex.enumerateMatches(in: text, range: NSRange(location: 0, length: ns.length)) { match, _, _ in
+        let masked = SQLText.maskedUTF16(text, syntax: dialect.syntax)
+        Self.aliasRegex.enumerateMatches(in: masked, range: NSRange(location: 0, length: ns.length)) { match, _, _ in
             guard let match else { return }
             let rawTable = ns.substring(with: match.range(at: 2))
             let cleaned = rawTable.replacingOccurrences(of: "`", with: "")
@@ -322,20 +333,24 @@ public struct SQLCompletionEngine {
         return (tables, aliases)
     }
 
-    /// `from|join|… table alias` definitions in `scope`, with the alias token's end
-    /// offset (so a still-being-typed alias can be left alone).
-    private func aliasDefinitions(in text: String, scope: NSRange)
-        -> [(table: String, alias: String, end: Int)] {
+    /// Every `from|join|… table [alias]` in `scope`, with the end offset of the alias
+    /// token (so a still-being-typed alias can be left alone).
+    private func tableUses(in text: String, scope: NSRange)
+        -> [(table: String, alias: String?, end: Int)] {
+        let masked = SQLText.maskedUTF16(text, syntax: dialect.syntax)
         let ns = text as NSString
-        var out: [(table: String, alias: String, end: Int)] = []
-        Self.aliasRegex.enumerateMatches(in: text, range: scope) { match, _, _ in
-            guard let match, match.range(at: 3).location != NSNotFound else { return }
-            let alias = ns.substring(with: match.range(at: 3))
-            guard !Self.aliasStopWords.contains(alias.lowercased()) else { return }
+        var out: [(table: String, alias: String?, end: Int)] = []
+        Self.aliasRegex.enumerateMatches(in: masked, range: scope) { match, _, _ in
+            guard let match else { return }
             let rawTable = ns.substring(with: match.range(at: 2))
                 .replacingOccurrences(of: "`", with: "").replacingOccurrences(of: "\"", with: "")
             let table = rawTable.split(separator: ".").last.map(String.init) ?? rawTable
-            out.append((table, alias, match.range(at: 3).location + match.range(at: 3).length))
+            var alias: String?
+            if match.range(at: 3).location != NSNotFound {
+                let word = ns.substring(with: match.range(at: 3))
+                if !Self.aliasStopWords.contains(word.lowercased()) { alias = word }
+            }
+            out.append((table, alias, match.range(at: alias == nil ? 2 : 3).upperBound))
         }
         return out
     }

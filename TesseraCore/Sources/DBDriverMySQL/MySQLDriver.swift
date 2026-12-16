@@ -8,39 +8,32 @@ import Logging
 
 /// MySQL implementation of `DatabaseDriver`, built on MySQLNIO. MySQLNIO has no
 /// modern async pool, so this holds a single `MySQLConnection` and bridges its
-/// `EventLoopFuture` API to async/await. One instance per session.
+/// `EventLoopFuture` API to async/await. One instance serves the session's browsing;
+/// every console asks it for a `dedicatedSession`.
 public actor MySQLDriver: DatabaseDriver {
+    private struct Target: Sendable {
+        var profile: ConnectionProfile
+        var secrets: Secrets
+        var endpoint: NetworkEndpoint
+    }
+
     private var connection: MySQLConnection?
-    private var databaseName: String?
-    /// Kept so a second connection can be opened to `KILL QUERY` the running one.
-    private var reconnectInfo: (profile: ConnectionProfile, secrets: Secrets, endpoint: NetworkEndpoint)?
+    private var target: Target?
+    /// What `KILL QUERY` is aimed at.
     private var connectionID: Int?
+    private let readOnly: Bool
+    private var state = SQLSessionState()
+    private var serverSyntax = SQLSyntax.mysql
+    /// The `sql_select_limit` the connection currently has.
+    private var selectLimit: Int?
 
     // Serializes access to the single connection: actor reentrancy would otherwise
-    // let a second execute() interleave with a first at its `await`, and MySQLNIO's
-    // connection cannot run concurrent queries.
+    // let a second execute() interleave with a first at its `await`.
     private var busy = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
-    /// Mutable state shared between `stream`'s event-loop callback and the
-    /// calling task, guarded by its lock.
-    private final class StreamState: @unchecked Sendable {
-        let lock = NSLock()
-        var began = false
-        var batch: [[Cell]] = []
-        var sinkError: Error?
-    }
-
-    /// A single value written on the event loop and read by the calling task.
-    private final class LockedBox<Value>: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value: Value
-        init(_ value: Value) { self.value = value }
-        func get() -> Value { lock.withLock { value } }
-        func set(_ new: Value) { lock.withLock { value = new } }
-    }
-
-    public init() {}
+    public init() { readOnly = false }
+    private init(readOnly: Bool) { self.readOnly = readOnly }
 
     private func lock() async {
         while busy { await withCheckedContinuation { waiters.append($0) } }
@@ -52,236 +45,309 @@ public actor MySQLDriver: DatabaseDriver {
         if !waiters.isEmpty { waiters.removeFirst().resume() }
     }
 
+    // MARK: Connection
+
     public func connect(profile: ConnectionProfile, secrets: Secrets, endpoint: NetworkEndpoint) async throws {
         await close()
+        target = Target(profile: profile, secrets: secrets, endpoint: endpoint)
         do {
-            let address = try SocketAddress.makeAddressResolvingHost(endpoint.host, port: endpoint.port)
-            // Use the shared singleton group so no per-connection threads leak.
-            let connection = try await MySQLConnection.connect(
-                to: address,
-                username: profile.username,
-                database: profile.database,
-                password: secrets.databasePassword ?? "",
-                tlsConfiguration: Self.makeTLS(profile.tlsMode),
-                logger: Self.driverLogger,
-                on: MultiThreadedEventLoopGroup.singleton.next()
-            ).get()
-            self.connection = connection
-            self.databaseName = profile.database
-            self.reconnectInfo = (profile, secrets, endpoint)
-            // Needed to target KILL QUERY at this session.
-            if let rows = try? await connection.simpleQuery("SELECT CONNECTION_ID()").get(),
-               let text = rows.first.flatMap({ Self.text($0.column("CONNECTION_ID()")) }) {
-                self.connectionID = Int(text)
-            }
+            _ = try await openConnection()
         } catch {
             await close()
-            throw DatabaseError.connectionFailed(String(describing: error))
+            throw error
         }
+    }
+
+    public func dedicatedSession(readOnly: Bool) async throws -> any DatabaseDriver {
+        guard let target else { throw DatabaseError.notConnected }
+        let driver = MySQLDriver(readOnly: readOnly)
+        try await driver.connect(profile: target.profile, secrets: target.secrets, endpoint: target.endpoint)
+        return driver
+    }
+
+    private func openConnection() async throws -> MySQLConnection {
+        guard let target else { throw DatabaseError.notConnected }
+        let connection = try await Self.open(target)
+        do {
+            if readOnly { try await Self.send("SET SESSION TRANSACTION READ ONLY", on: connection) }
+            var settings: [String?] = []
+            let query = MySQLTextQuery(.query("SELECT CONNECTION_ID(), @@sql_mode"), onRow: { row in
+                settings = row.map { $0.map { String(buffer: $0) } }
+            })
+            try await connection.send(query, logger: Self.driverLogger).get()
+            connectionID = settings.first?.flatMap { Int($0) }
+            serverSyntax = Self.syntax(kind: target.profile.kind, sqlMode: settings.last.flatMap { $0 } ?? "")
+        } catch {
+            try? await connection.close().get()
+            throw DatabaseError.connectionFailed(Self.message(for: error))
+        }
+        state = SQLSessionState()
+        selectLimit = nil
+        self.connection = connection
+        return connection
+    }
+
+    private static func open(_ target: Target) async throws -> MySQLConnection {
+        let mode = target.profile.tlsMode
+        let connection: MySQLConnection
+        do {
+            let address = try await resolve(target.endpoint)
+            // The shared singleton group, so no per-connection threads leak.
+            connection = try await MySQLConnection.connect(
+                to: address,
+                username: target.profile.username,
+                database: target.profile.database,
+                password: target.secrets.databasePassword,
+                tlsConfiguration: makeTLS(mode),
+                serverHostname: NetworkEndpoint.tlsServerName(for: target.profile.host),
+                logger: driverLogger,
+                on: MultiThreadedEventLoopGroup.singleton.next()
+            ).get()
+        } catch {
+            throw DatabaseError.connectionFailed(message(for: error))
+        }
+        // MySQLNIO carries on in plain text when the server offers no TLS.
+        if mode != .disable, mode != .prefer {
+            let encrypted: Void? = try? await connection.channel.pipeline
+                .containsHandler(type: NIOSSLClientHandler.self).get()
+            guard encrypted != nil else {
+                try? await connection.close().get()
+                throw DatabaseError.connectionFailed("The server does not support TLS, which this connection requires.")
+            }
+        }
+        return connection
+    }
+
+    /// Name resolution blocks, so it runs off the cooperative pool.
+    private static func resolve(_ endpoint: NetworkEndpoint) async throws -> SocketAddress {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(with: Result {
+                    try SocketAddress.makeAddressResolvingHost(endpoint.host, port: endpoint.port)
+                })
+            }
+        }
+    }
+
+    /// The open connection, replacing one the server dropped — but not silently when
+    /// something of the user's went down with it.
+    private func liveConnection() async throws -> MySQLConnection {
+        guard target != nil else { throw DatabaseError.notConnected }
+        if let connection, !connection.isClosed { return connection }
+        let lostState = connection != nil && !state.isDisposable
+        connection = nil
+        state = SQLSessionState()
+        if lostState { throw DatabaseError.sessionLost }
+        return try await openConnection()
+    }
+
+    /// Doesn't wait for a running statement: it is stopped and its caller gets an error.
+    public func close() async {
+        let connection = self.connection
+        let wasBusy = busy
+        let killTarget = target, id = connectionID
+        self.connection = nil
+        target = nil
+        connectionID = nil
+        guard let connection else { return }
+        if wasBusy, let killTarget, let id {
+            Task { await Self.kill("KILL \(id)", at: killTarget) }
+        }
+        try? await connection.close().get()
+    }
+
+    // MARK: Statements
+
+    /// Runs one statement, keeping the session state and the error mapping in one place.
+    @discardableResult
+    private func send(_ sql: String, on connection: MySQLConnection,
+                      onColumns: @escaping ([MySQLTextQuery.Column]) -> Void = { _ in },
+                      onRow: @escaping ([ByteBuffer?]) -> Void = { _ in }) async throws -> MySQLTextQuery.Outcome {
+        guard sql.utf8.count < MySQLTextQuery.maxPacketPayload - 1 else {
+            throw DatabaseError.queryFailed("The statement is longer than 16 MB, the most one packet can carry.")
+        }
+        let query = MySQLTextQuery(.query(sql), onColumns: onColumns, onRow: onRow)
+        do {
+            try Task.checkCancellation()
+            try await withServerCancellation { await self.killRunningQuery() } _: {
+                try await connection.send(query, logger: Self.driverLogger).get()
+            }
+        } catch {
+            if state.transaction != .none, !connection.isClosed {
+                // A deadlock ends the transaction, most other errors don't: ask.
+                let ping = MySQLTextQuery(.ping)
+                if (try? await connection.send(ping, logger: Self.driverLogger).get()) != nil {
+                    state.rejected(serverState: ping.outcome.transaction)
+                }
+            }
+            throw Self.queryError(error)
+        }
+        state.succeeded(sql, syntax: serverSyntax, serverState: query.outcome.transaction)
+        return query.outcome
+    }
+
+    @discardableResult
+    private static func send(_ sql: String, on connection: MySQLConnection) async throws -> MySQLTextQuery.Outcome {
+        let query = MySQLTextQuery(.query(sql))
+        try await connection.send(query, logger: driverLogger).get()
+        return query.outcome
+    }
+
+    /// Has the server stop a SELECT after `limit` rows rather than sending all of them.
+    /// It only affects statements without a LIMIT of their own.
+    private func setSelectLimit(_ limit: Int?, for sql: String, on connection: MySQLConnection) async throws {
+        guard limit != selectLimit, SQLText.isRead(sql, syntax: serverSyntax) else { return }
+        do {
+            try await Self.send("SET SESSION sql_select_limit = \(limit.map(String.init) ?? "DEFAULT")", on: connection)
+        } catch {
+            throw Self.queryError(error)
+        }
+        selectLimit = limit
     }
 
     public func execute(_ sql: String, maxRows: Int?) async throws -> QueryResult {
         await lock()
         defer { unlock() }
-        // Re-checked after acquiring the lock: a close() may have torn the
-        // connection down while this call was queued.
-        guard let connection else { throw DatabaseError.notConnected }
+        let connection = try await liveConnection()
+        // One more than asked for tells a full page from a cut-off one.
+        try await setSelectLimit(maxRows.map { $0 + 1 }, for: sql, on: connection)
         let clock = ContinuousClock()
         let start = clock.now
-        do {
-            // A plain INSERT/UPDATE/DELETE returns no rows — report the affected
-            // count from the OK packet instead.
-            if SQLText.isDML(sql) {
-                let affected = LockedBox<UInt64>(0)
-                _ = try await connection.query(sql, onMetadata: { affected.set($0.affectedRows) }).get()
-                return QueryResult(columns: [], rows: [], rowsAffected: Int(affected.get()),
-                                   elapsed: clock.now - start)
-            }
-
-            // simpleQuery uses the text protocol (COM_QUERY): every value arrives
-            // as UTF-8 text, which is what we want for generic display.
-            let rows = try await connection.simpleQuery(sql).get()
-            var columns: [ColumnDescriptor] = []
-            if let first = rows.first {
-                columns = first.columnDefinitions.map {
-                    ColumnDescriptor(name: $0.name, typeName: Self.typeName(for: $0.columnType))
-                }
-            }
-            var resultRows: [[Cell]] = []
-            var truncated = false
-            for row in rows {
-                // COM_QUERY buffers the whole result, so the cap trims what we keep
-                // and decode rather than what the server sends.
-                if let maxRows, resultRows.count >= maxRows { truncated = true; break }
-                // Read values positionally: `row.column(name:)` does a linear scan of
-                // the column list per cell (O(cols²) per row), and the text protocol
-                // only needs the raw buffer anyway.
-                var cells: [Cell] = []
-                cells.reserveCapacity(row.values.count)
-                for value in row.values {
-                    cells.append(Cell(Self.text(buffer: value)))
-                }
-                resultRows.append(cells)
-            }
-            // mysql-nio reads column definitions off the first row, so a zero-row
-            // SELECT arrives with no columns; record that it is row-returning anyway
-            // (from the SQL) so the UI shows a "No results" state, not a command banner.
-            return QueryResult(columns: columns, rows: resultRows,
-                               elapsed: clock.now - start, isTruncated: truncated,
-                               returnsRows: !columns.isEmpty || SQLText.returnsRows(sql))
-        } catch is CancellationError {
-            throw DatabaseError.cancelled
-        } catch {
-            throw DatabaseError.queryFailed(String(describing: error))
-        }
-    }
-
-    /// Friendly type name for a wire-protocol column type. `String(describing:)`
-    /// yields `MYSQL_TYPE_LONG`-style names that neither read well in the grid
-    /// header nor match `SQLTypes.isNumeric`'s information-schema spellings, so
-    /// numbers lost their alignment, sorting and unquoted export. Map to the
-    /// names `SHOW COLUMNS` would use.
-    static func typeName(for type: MySQLProtocol.DataType) -> String {
-        switch type {
-        case .decimal, .newdecimal: "decimal"
-        case .tiny: "tinyint"
-        case .short: "smallint"
-        case .long: "int"
-        case .int24: "mediumint"
-        case .longlong: "bigint"
-        case .float: "float"
-        case .double: "double"
-        case .year: "year"
-        case .bit: "bit"
-        case .timestamp, .timestamp2: "timestamp"
-        case .date, .newdate: "date"
-        case .time, .time2: "time"
-        case .datetime, .datetime2: "datetime"
-        case .varchar, .varString: "varchar"
-        case .string: "char"
-        case .enum: "enum"
-        case .set: "set"
-        case .tinyBlob: "tinyblob"
-        case .mediumBlob: "mediumblob"
-        case .longBlob: "longblob"
-        case .blob: "blob"
-        case .json: "json"
-        case .geometry: "geometry"
-        case .null: "null"
-        default: String(describing: type).lowercased()
-        }
+        let rows = RowCollector(limit: maxRows)
+        let outcome = try await send(sql, on: connection,
+                                     onColumns: { rows.columns = $0 }, onRow: { rows.append($0) })
+        return QueryResult(columns: outcome.columns.map(Self.descriptor), rows: rows.rows,
+                           rowsAffected: outcome.returnedRows ? nil : outcome.affectedRows,
+                           elapsed: clock.now - start, isTruncated: rows.isTruncated,
+                           returnsRows: outcome.returnedRows)
     }
 
     public func stream(_ sql: String, batchSize: Int, into sink: RowSink) async throws {
-        let batchSize = max(1, batchSize)
         await lock()
         defer { unlock() }
-        guard let connection else { throw DatabaseError.notConnected }
+        let connection = try await liveConnection()
+        try await setSelectLimit(nil, for: sql, on: connection)
+        let writer = SinkWriter(sink: sink, batchSize: max(1, batchSize)) {
+            // The rest of the rows would otherwise keep coming with nowhere to go.
+            Task { await self.killRunningQuery() }
+        }
+        do {
+            let outcome = try await send(sql, on: connection,
+                                         onColumns: { writer.begin($0) }, onRow: { writer.append($0) })
+            if !outcome.returnedRows { writer.begin([]) }
+        } catch {
+            throw writer.failure ?? error
+        }
+        try writer.finish()
+    }
 
-        // DML has no result set; emit an empty header so the sink still yields a
-        // valid (empty) file.
-        if SQLText.isDML(sql) {
-            do {
-                _ = try await connection.simpleQuery(sql).get()
-            } catch is CancellationError {
-                throw DatabaseError.cancelled
-            } catch {
-                throw DatabaseError.queryFailed(String(describing: error))
-            }
-            try sink.begin(columns: [])
+    /// Collects up to `limit` rows and only counts on from there. Confined to the
+    /// connection's event loop until the statement completed.
+    private final class RowCollector: @unchecked Sendable {
+        var columns: [MySQLTextQuery.Column] = []
+        private(set) var rows: [[Cell]] = []
+        private(set) var isTruncated = false
+        private let limit: Int
+
+        init(limit: Int?) { self.limit = limit ?? .max }
+
+        func append(_ values: [ByteBuffer?]) {
+            guard rows.count < limit else { isTruncated = true; return }
+            rows.append(MySQLDriver.cells(values, columns: columns))
+        }
+    }
+
+    /// Feeds a sink from the event loop. Confined to it like `RowCollector`. The first
+    /// error stops the writing and is rethrown once the statement ended.
+    private final class SinkWriter: @unchecked Sendable {
+        private let sink: RowSink
+        private let batchSize: Int
+        private let onFailure: () -> Void
+        private var columns: [MySQLTextQuery.Column] = []
+        private var batch: [[Cell]] = []
+        private(set) var failure: Error?
+
+        init(sink: RowSink, batchSize: Int, onFailure: @escaping () -> Void) {
+            self.sink = sink
+            self.batchSize = batchSize
+            self.onFailure = onFailure
+        }
+
+        func begin(_ columns: [MySQLTextQuery.Column]) {
+            self.columns = columns
+            attempt { try sink.begin(columns: columns.map(MySQLDriver.descriptor)) }
+        }
+
+        func append(_ values: [ByteBuffer?]) {
+            guard failure == nil else { return }
+            batch.append(MySQLDriver.cells(values, columns: columns))
+            guard batch.count >= batchSize else { return }
+            attempt { try sink.write(batch) }
+            batch.removeAll(keepingCapacity: true)
+        }
+
+        func finish() throws {
+            if let failure { throw failure }
+            if !batch.isEmpty { try sink.write(batch) }
             try sink.finish()
-            return
         }
 
-        // Stream via the text-protocol `onRow` callback — the whole result never
-        // buffers. `onRow` runs serially on the connection's event loop and the
-        // driver reads the state back after `.get()`; the lock makes that
-        // cross-thread handoff enforced rather than argued in prose. It is
-        // uncontended on the happy path. Sink calls are synchronous; a thrown
-        // sink error is stashed and rethrown (a callback can't stop the query).
-        let state = StreamState()
-        do {
-            try await connection.simpleQuery(sql) { row in
-                state.lock.withLock {
-                    guard state.sinkError == nil else { return }
-                    do {
-                        if !state.began {
-                            let columns = row.columnDefinitions.map {
-                                ColumnDescriptor(name: $0.name, typeName: Self.typeName(for: $0.columnType))
-                            }
-                            try sink.begin(columns: columns)
-                            state.began = true
-                        }
-                        var cells: [Cell] = []
-                        cells.reserveCapacity(row.values.count)
-                        for value in row.values {
-                            cells.append(Cell(Self.text(buffer: value)))
-                        }
-                        state.batch.append(cells)
-                        if state.batch.count >= batchSize {
-                            try sink.write(state.batch)
-                            state.batch.removeAll(keepingCapacity: true)
-                        }
-                    } catch {
-                        state.sinkError = error
-                    }
-                }
-            }.get()
-        } catch is CancellationError {
-            throw DatabaseError.cancelled
-        } catch {
-            if let sinkError = state.lock.withLock({ state.sinkError }) { throw sinkError }
-            throw DatabaseError.queryFailed(String(describing: error))
+        private func attempt(_ work: () throws -> Void) {
+            do { try work() } catch {
+                failure = error
+                onFailure()
+            }
         }
-        let (began, batch, sinkError) = state.lock.withLock {
-            (state.began, state.batch, state.sinkError)
-        }
-        if let sinkError { throw sinkError }
-        if !began { try sink.begin(columns: []) }
-        if !batch.isEmpty { try sink.write(batch) }
-        try sink.finish()
     }
 
-    /// The single connection is already serialized by `lock()`, so a plain
-    /// START TRANSACTION … COMMIT is atomic here.
-    public func executeTransaction(_ statements: [String]) async throws {
-        guard !statements.isEmpty else { return }
+    @discardableResult
+    public func executeTransaction(_ steps: [TransactionStep]) async throws -> [Int?] {
+        guard !steps.isEmpty else { return [] }
         await lock()
         defer { unlock() }
-        guard let connection else { throw DatabaseError.notConnected }
+        let connection = try await liveConnection()
+        // Starting a transaction would commit the one the user has open.
+        let nested = state.transaction != .none
+        try await send(nested ? "SAVEPOINT tessera_edit" : "START TRANSACTION", on: connection)
         do {
-            _ = try await connection.simpleQuery("START TRANSACTION").get()
-            do {
-                for statement in statements {
-                    _ = try await connection.simpleQuery(statement).get()
+            var counts: [Int?] = []
+            for step in steps {
+                let outcome = try await send(step.sql, on: connection)
+                let count = outcome.matchedRows ?? outcome.affectedRows
+                if let expected = step.expectedRows, let count, count > expected {
+                    throw DatabaseError.tooManyRows(expected: expected, actual: count, statement: step.sql)
                 }
-                _ = try await connection.simpleQuery("COMMIT").get()
-            } catch {
-                _ = try? await connection.simpleQuery("ROLLBACK").get()
-                throw error
+                counts.append(count)
             }
-        } catch is CancellationError {
-            throw DatabaseError.cancelled
+            try await send(nested ? "RELEASE SAVEPOINT tessera_edit" : "COMMIT", on: connection)
+            return counts
         } catch {
-            throw DatabaseError.queryFailed(String(describing: error))
+            // Its own task: a cancelled one would send nothing.
+            await Task {
+                _ = try? await send(nested ? "ROLLBACK TO SAVEPOINT tessera_edit" : "ROLLBACK", on: connection)
+            }.value
+            throw error
         }
     }
+
+    public func transactionState() async -> TransactionState {
+        connection?.isClosed == false ? state.transaction : .none
+    }
+
+    public func holdsState() async -> Bool { !state.isDisposable }
+
+    public func syntax() async -> SQLSyntax? { serverSyntax }
 
     /// Opens a short-lived second connection and issues `KILL QUERY` — the busy
     /// primary connection can't carry the request itself.
-    public func cancelRunningQuery() async {
-        guard let connectionID, let info = reconnectInfo else { return }
-        guard let address = try? SocketAddress.makeAddressResolvingHost(info.endpoint.host,
-                                                                       port: info.endpoint.port),
-              let killer = try? await MySQLConnection.connect(
-                to: address,
-                username: info.profile.username,
-                database: info.profile.database,
-                password: info.secrets.databasePassword ?? "",
-                tlsConfiguration: Self.makeTLS(info.profile.tlsMode),
-                on: MultiThreadedEventLoopGroup.singleton.next()).get()
-        else { return }
-        _ = try? await killer.simpleQuery("KILL QUERY \(connectionID)").get()
+    private func killRunningQuery() async {
+        guard busy, let connectionID, let target else { return }
+        await Self.kill("KILL QUERY \(connectionID)", at: target)
+    }
+
+    private static func kill(_ statement: String, at target: Target) async {
+        guard let killer = try? await open(target) else { return }
+        _ = try? await send(statement, on: killer)
         try? await killer.close().get()
     }
 
@@ -290,9 +356,10 @@ public actor MySQLDriver: DatabaseDriver {
         return result.rows.first?.first?.text ?? "unknown"
     }
 
+    // MARK: Schema
+
     public func fetchSchema() async throws -> DatabaseTree {
-        guard connection != nil else { throw DatabaseError.notConnected }
-        let database = databaseName ?? ""
+        guard let database = target?.profile.database else { throw DatabaseError.notConnected }
 
         // table_rows is the storage engine's estimate (exact only for MyISAM);
         // the sidebar badge just needs the magnitude.
@@ -392,15 +459,71 @@ public actor MySQLDriver: DatabaseDriver {
         return DatabaseTree(databaseName: database, schemas: [SchemaNamespace(name: database, tables: schemaTables)])
     }
 
-    public func close() async {
-        // Under the same lock as queries: closing mid-flight would tear the
-        // connection down underneath an in-flight simpleQuery.
-        await lock()
-        defer { unlock() }
-        if let connection {
-            try? await connection.close().get()
+    // MARK: Values
+
+    /// Character set id of data that isn't text.
+    private static let binaryCharset: UInt8 = 63
+
+    private static func isBinary(_ column: MySQLTextQuery.Column) -> Bool {
+        guard column.characterSet.rawValue == binaryCharset else { return false }
+        switch column.columnType {
+        case .varchar, .varString, .string, .tinyBlob, .mediumBlob, .longBlob, .blob, .geometry: return true
+        default: return false
         }
-        connection = nil
+    }
+
+    static func descriptor(_ column: MySQLTextQuery.Column) -> ColumnDescriptor {
+        ColumnDescriptor(name: column.name,
+                         typeName: typeName(for: column.columnType, isBinary: isBinary(column)),
+                         origin: column.orgTable.isEmpty ? nil
+                            : .name(schema: column.schema, table: column.orgTable))
+    }
+
+    /// The text protocol sends every value as text, except that binary strings and BIT
+    /// arrive as their bytes; those show as `0x…` and as a number.
+    static func cells(_ values: [ByteBuffer?], columns: [MySQLTextQuery.Column]) -> [Cell] {
+        zip(values, columns).map { value, column in
+            guard let value else { return .null }
+            if column.columnType == .bit {
+                return Cell(String(value.readableBytesView.reduce(UInt64(0)) { $0 << 8 | UInt64($1) }))
+            }
+            return Cell(isBinary(column) ? BinaryText.hex(value.readableBytesView) : String(buffer: value))
+        }
+    }
+
+    /// Friendly type name for a wire-protocol column type. `String(describing:)`
+    /// yields `MYSQL_TYPE_LONG`-style names that neither read well in the grid
+    /// header nor match `SQLTypes.isNumeric`'s information-schema spellings. TEXT and
+    /// BLOB share their wire types, as do CHAR and BINARY; the character set tells.
+    static func typeName(for type: MySQLProtocol.DataType, isBinary: Bool = false) -> String {
+        switch type {
+        case .decimal, .newdecimal: "decimal"
+        case .tiny: "tinyint"
+        case .short: "smallint"
+        case .long: "int"
+        case .int24: "mediumint"
+        case .longlong: "bigint"
+        case .float: "float"
+        case .double: "double"
+        case .year: "year"
+        case .bit: "bit"
+        case .timestamp, .timestamp2: "timestamp"
+        case .date, .newdate: "date"
+        case .time, .time2: "time"
+        case .datetime, .datetime2: "datetime"
+        case .varchar, .varString: isBinary ? "varbinary" : "varchar"
+        case .string: isBinary ? "binary" : "char"
+        case .enum: "enum"
+        case .set: "set"
+        case .tinyBlob: isBinary ? "tinyblob" : "tinytext"
+        case .mediumBlob: isBinary ? "mediumblob" : "mediumtext"
+        case .longBlob: isBinary ? "longblob" : "longtext"
+        case .blob: isBinary ? "blob" : "text"
+        case .json: "json"
+        case .geometry: "geometry"
+        case .null: "null"
+        default: String(describing: type).lowercased()
+        }
     }
 
     // MARK: - Helpers
@@ -426,16 +549,32 @@ public actor MySQLDriver: DatabaseDriver {
         return config
     }
 
-    private static func text(_ data: MySQLData?) -> String? {
-        // COM_QUERY uses the text protocol, so every non-null value is UTF-8 text
-        // in the buffer regardless of column type (int, decimal, datetime, …).
-        text(buffer: data?.buffer)
+    static func syntax(kind: DatabaseKind, sqlMode: String) -> SQLSyntax {
+        var syntax = kind == .mariadb ? SQLSyntax.mariadb : .mysql
+        let modes = sqlMode.uppercased().split(separator: ",")
+        if modes.contains("NO_BACKSLASH_ESCAPES") { syntax.backslashEscapes = false }
+        if modes.contains("ANSI_QUOTES") { syntax.doubleQuotesAreStrings = false }
+        return syntax
     }
 
-    /// Decodes a raw column buffer straight to text, skipping the `MySQLData`
-    /// wrapper — the row loop reads values positionally.
-    private static func text(buffer: ByteBuffer?) -> String? {
-        guard var buffer else { return nil }
-        return buffer.readString(length: buffer.readableBytes)
+    private static func queryError(_ error: Error) -> Error {
+        if error is DatabaseError { return error }
+        if error is CancellationError || (error as? MySQLServerError)?.isInterruption == true {
+            return DatabaseError.cancelled
+        }
+        return DatabaseError.queryFailed(message(for: error))
     }
+
+    private static func message(for error: Error) -> String {
+        switch error {
+        case DatabaseError.connectionFailed(let message), DatabaseError.queryFailed(let message): message
+        case MySQLError.server(let packet): MySQLServerError(packet).description
+        case let error as MySQLError: error.message
+        default: String(describing: error)
+        }
+    }
+}
+
+extension MySQLTextQuery.Outcome {
+    var transaction: TransactionState { status.contains(.SERVER_STATUS_IN_TRANS) ? .open : .none }
 }

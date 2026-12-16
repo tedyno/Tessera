@@ -15,7 +15,8 @@ public enum GridClipboard {
     /// Returns nil only when a format cannot represent the input (JSON encoding
     /// failure).
     public static func text(format: Format, columns: [ColumnDescriptor],
-                            matrix: [[String?]], table: String) -> String? {
+                            matrix: [[String?]], table: String,
+                            dialect: any SQLDialect) -> String? {
         switch format {
         case .tsv:
             return matrix.map { row in
@@ -28,10 +29,11 @@ public enum GridClipboard {
             }
             return ([header] + body).joined(separator: "\n")
         case .json:
+            let keys = ResultExport.uniqueKeys(columns)
             let objects = matrix.map { row -> [String: Any] in
                 var object: [String: Any] = [:]
                 for (index, column) in columns.enumerated() where index < row.count {
-                    object[column.name] = jsonValue(row[index], typeName: column.typeName)
+                    object[keys[index]] = jsonValue(row[index], typeName: column.typeName)
                 }
                 return object
             }
@@ -40,11 +42,11 @@ public enum GridClipboard {
                   let string = String(data: data, encoding: .utf8) else { return nil }
             return string
         case .insert:
-            let columnList = columns.map(\.name).joined(separator: ", ")
+            let columnList = columns.map { dialect.quoteIfNeeded($0.name) }.joined(separator: ", ")
             return matrix.map { row in
                 let values = columns.enumerated().map { index, column in
                     SQLTypes.literal(index < row.count ? row[index] : nil,
-                                     typeName: column.typeName)
+                                     typeName: column.typeName, dialect: dialect)
                 }.joined(separator: ", ")
                 return "INSERT INTO \(table) (\(columnList)) VALUES (\(values));"
             }.joined(separator: "\n")

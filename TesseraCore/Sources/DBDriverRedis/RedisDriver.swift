@@ -13,13 +13,20 @@ public actor RedisDriver: DatabaseDriver, KeyValueDriver {
     private var handler: RESPClientHandler?
     private var databaseIndex = 0
     private var serverVersionString: String?
+    private var target: (profile: ConnectionProfile, secrets: Secrets, endpoint: NetworkEndpoint)?
+    /// Between MULTI and EXEC.
+    private var isQueueing = false
+    /// The connection was moved to another database, or watches keys.
+    private var hasSettings = false
+    private let readOnly: Bool
 
     // Serializes command batches: actor reentrancy would otherwise interleave
     // two multi-command operations (e.g. a SCAN page's TYPE/TTL pipeline).
     private var busy = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
-    public init() {}
+    public init() { readOnly = false }
+    private init(readOnly: Bool) { self.readOnly = readOnly }
 
     private func lock() async {
         while busy { await withCheckedContinuation { waiters.append($0) } }
@@ -36,6 +43,36 @@ public actor RedisDriver: DatabaseDriver, KeyValueDriver {
     public func connect(profile: ConnectionProfile, secrets: Secrets,
                         endpoint: NetworkEndpoint) async throws {
         await close()
+        target = (profile, secrets, endpoint)
+        do {
+            try await open()
+        } catch {
+            await close()
+            throw error
+        }
+    }
+
+    public func dedicatedSession(readOnly: Bool) async throws -> any DatabaseDriver {
+        guard let target else { throw DatabaseError.notConnected }
+        let driver = RedisDriver(readOnly: readOnly)
+        try await driver.connect(profile: target.profile, secrets: target.secrets, endpoint: target.endpoint)
+        return driver
+    }
+
+    /// Replaces a connection the server dropped, but not silently when a MULTI or a
+    /// SELECT went down with it.
+    private func ensureConnected() async throws {
+        guard target != nil else { throw DatabaseError.notConnected }
+        if let channel, channel.isActive { return }
+        let lostState = isQueueing || hasSettings
+        isQueueing = false
+        hasSettings = false
+        if lostState { throw DatabaseError.sessionLost }
+        try await open()
+    }
+
+    private func open() async throws {
+        guard let (profile, secrets, endpoint) = target else { throw DatabaseError.notConnected }
         let handler = RESPClientHandler()
         // Redis has no STARTTLS: the socket speaks TLS from byte one or not at
         // all, so `prefer` cannot negotiate and stays plain (the common case —
@@ -59,14 +96,7 @@ public actor RedisDriver: DatabaseDriver, KeyValueDriver {
                 throw DatabaseError.connectionFailed("TLS setup failed: \(error)")
             }
         }
-        // SNI wants the certificate's name (the profile host, not the tunnel
-        // endpoint) — and must be nil for IP literals, which SNI cannot carry.
-        // Only actual dotted-quad / IPv6 shapes count; an all-hex *hostname*
-        // like "abc" still gets SNI.
-        let isIPLiteral = profile.host.contains(":")
-            || profile.host.range(of: #"^\d{1,3}(\.\d{1,3}){3}$"#,
-                                  options: .regularExpression) != nil
-        let serverHostname = isIPLiteral ? nil : profile.host
+        let serverHostname = NetworkEndpoint.tlsServerName(for: profile.host)
         do {
             let channel = try await ClientBootstrap(group: MultiThreadedEventLoopGroup.singleton)
                 .channelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
@@ -108,21 +138,28 @@ public actor RedisDriver: DatabaseDriver, KeyValueDriver {
             databaseIndex = index
             try check(await send(["PING"]))
             serverVersionString = try await fetchServerVersion()
-        } catch let error as DatabaseError {
-            await close()
-            throw error
+        } catch DatabaseError.queryFailed(let message) {
+            await closeChannel()
+            throw DatabaseError.connectionFailed(message)
         } catch {
-            await close()
-            throw DatabaseError.connectionFailed("Redis handshake failed: \(error)")
+            await closeChannel()
+            throw error is DatabaseError ? error
+                : DatabaseError.connectionFailed("Redis handshake failed: \(error)")
         }
     }
 
     public func close() async {
-        if let channel {
-            try? await channel.close().get()
-        }
+        target = nil
+        isQueueing = false
+        hasSettings = false
+        await closeChannel()
+    }
+
+    private func closeChannel() async {
+        let open = channel
         channel = nil
         handler = nil
+        try? await open?.close().get()
     }
 
     // MARK: DatabaseDriver
@@ -162,32 +199,48 @@ public actor RedisDriver: DatabaseDriver, KeyValueDriver {
                 tokens == nil ? "Unbalanced quote in the command" : "Empty command")
         }
         try Self.checkSupported(command)
+        if readOnly, !MCPSQLPolicy.isReadOnly(sql, engine: .redis) {
+            throw DatabaseError.unsupported("\(command[0].uppercased()) writes, and this session only reads.")
+        }
         await lock()
         defer { unlock() }
+        try await ensureConnected()
         let clock = ContinuousClock()
         let start = clock.now
         let reply = try await send(command)
         if case .error(let message) = reply {
             throw DatabaseError.queryFailed(message)
         }
+        switch command[0].uppercased() {
+        case "MULTI": isQueueing = true
+        case "EXEC", "DISCARD": isQueueing = false
+        case "SELECT", "WATCH", "AUTH": hasSettings = true
+        case "RESET": (isQueueing, hasSettings) = (false, false)
+        default: break
+        }
         var result = RedisReplyDisplay.result(command: command, reply: reply, maxRows: maxRows)
         result.elapsed = clock.now - start
         return result
     }
 
-    public func executeTransaction(_ statements: [String]) async throws {
+    public func transactionState() async -> TransactionState { isQueueing ? .open : .none }
+    public func holdsState() async -> Bool { isQueueing || hasSettings }
+
+    @discardableResult
+    public func executeTransaction(_ steps: [TransactionStep]) async throws -> [Int?] {
         // MULTI/EXEC: queue every command, then run atomically — mirrors the
         // SQL drivers' BEGIN…COMMIT contract.
-        let commands = try statements.map { statement -> [String] in
-            guard let command = RedisCommandLine.tokenize(statement), !command.isEmpty else {
+        let commands = try steps.map { step -> [String] in
+            guard let command = RedisCommandLine.tokenize(step.sql), !command.isEmpty else {
                 throw DatabaseError.queryFailed("Unbalanced quote in the command")
             }
             try Self.checkSupported(command)
             return command
         }
-        guard !commands.isEmpty else { return }
+        guard !commands.isEmpty else { return [] }
         await lock()
         defer { unlock() }
+        try await ensureConnected()
         try check(await send(["MULTI"]))
         do {
             for command in commands { try check(await send(command)) }
@@ -196,6 +249,7 @@ public actor RedisDriver: DatabaseDriver, KeyValueDriver {
             throw error
         }
         try Self.checkExecReply(await send(["EXEC"]))
+        return commands.map { _ in nil }
     }
 
     /// EXEC reports per-command failures *inside* its array rather than as a
@@ -221,11 +275,6 @@ public actor RedisDriver: DatabaseDriver, KeyValueDriver {
         DatabaseTree(databaseName: "db\(databaseIndex)", schemas: [])
     }
 
-    public func cancelRunningQuery() async {
-        // Single-command execution over one connection: nothing long-running to
-        // kill client-side. (CLIENT KILL needs a second connection; out of scope.)
-    }
-
     public func serverVersion() async throws -> String {
         if let serverVersionString { return serverVersionString }
         throw DatabaseError.notConnected
@@ -237,6 +286,7 @@ public actor RedisDriver: DatabaseDriver, KeyValueDriver {
                          count: Int) async throws -> (cursor: String, keys: [RedisKeyInfo]) {
         await lock()
         defer { unlock() }
+        try await ensureConnected()
         let reply = try await send(["SCAN", cursor, "MATCH", pattern.isEmpty ? "*" : pattern,
                                     "COUNT", String(count)])
         guard case .array(let parts?) = reply, parts.count == 2,
@@ -307,6 +357,7 @@ public actor RedisDriver: DatabaseDriver, KeyValueDriver {
         guard !keys.isEmpty else { return 0 }
         await lock()
         defer { unlock() }
+        try await ensureConnected()
         let reply = try await send(["DEL"] + keys)
         guard case .integer(let count) = reply else {
             if case .error(let message) = reply { throw DatabaseError.queryFailed(message) }
@@ -336,14 +387,23 @@ public actor RedisDriver: DatabaseDriver, KeyValueDriver {
         for command in commands {
             RESPCodec.encode(command: command, into: &buffer)
         }
+        guard !Task.isCancelled else { throw DatabaseError.cancelled }
         let futures = handler.expectReplies(count: commands.count, on: channel.eventLoop)
         channel.writeAndFlush(buffer, promise: nil)
         var replies: [RESPValue] = []
         replies.reserveCapacity(commands.count)
-        for future in futures {
-            replies.append(try await future.get())
+        // A command can't be taken back, only its connection dropped. The server
+        // notices once the command is done; here the caller is free at once.
+        do {
+            return try await withTaskCancellationHandler {
+                for future in futures { replies.append(try await future.get()) }
+                return replies
+            } onCancel: {
+                channel.close(promise: nil)
+            }
+        } catch where Task.isCancelled {
+            throw DatabaseError.cancelled
         }
-        return replies
     }
 
     private func fetchServerVersion() async throws -> String? {
@@ -388,7 +448,7 @@ final class RESPClientHandler: ChannelInboundHandler, @unchecked Sendable {
         eventLoop.execute {
             if self.isDead {
                 for promise in promises {
-                    promise.fail(DatabaseError.connectionFailed("Connection closed"))
+                    promise.fail(DatabaseError.queryFailed("Connection closed"))
                 }
             } else {
                 self.pending.append(contentsOf: promises)
@@ -421,7 +481,7 @@ final class RESPClientHandler: ChannelInboundHandler, @unchecked Sendable {
             // error counts: swallowing it would leave the stream desynced.
             do {
                 if try parser.next(&buffer) != nil {
-                    die(with: DatabaseError.connectionFailed(
+                    die(with: DatabaseError.queryFailed(
                         "Protocol desync: the server sent an unsolicited reply"), context: context)
                 }
             } catch {
@@ -432,7 +492,7 @@ final class RESPClientHandler: ChannelInboundHandler, @unchecked Sendable {
 
     func channelInactive(context: ChannelHandlerContext) {
         isDead = true
-        failAll(DatabaseError.connectionFailed("Connection closed"))
+        failAll(DatabaseError.queryFailed("Connection closed"))
         context.fireChannelInactive()
     }
 

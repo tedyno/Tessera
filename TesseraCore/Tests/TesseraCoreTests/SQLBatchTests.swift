@@ -6,7 +6,7 @@ import XCTest
 final class SQLBatchTests: XCTestCase {
 
     private func steps(_ sql: String, select range: NSRange) -> [String] {
-        SQLBatch.statements(in: sql, selectedUTF16Range: range).map { $0 }
+        SQLBatch.statements(in: sql, selectedUTF16Range: range, syntax: .postgres).map { $0 }
     }
 
     func testSelectionCoveringSeveralStatementsSplitsOnSemicolons() {
@@ -66,7 +66,7 @@ final class SQLBatchTests: XCTestCase {
     func testStepsAreNumberedFromOne() {
         let sql = "SELECT 1; SELECT 2"
         let all = NSRange(location: 0, length: (sql as NSString).length)
-        XCTAssertEqual(SQLBatch.steps(in: sql, selectedUTF16Range: all).map(\.number), [1, 2])
+        XCTAssertEqual(SQLBatch.steps(in: sql, selectedUTF16Range: all, syntax: .postgres).map(\.number), [1, 2])
     }
 
     // MARK: Labels

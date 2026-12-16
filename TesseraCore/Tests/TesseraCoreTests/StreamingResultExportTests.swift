@@ -21,13 +21,13 @@ final class StreamingResultExportTests: XCTestCase {
 
     private func streamedCSV(_ result: QueryResult, batchSize: Int) throws -> String {
         let out = InMemoryByteSink()
-        try feed(StreamingResultExport(format: .csv, into: out), result, batchSize: batchSize)
+        try feed(StreamingResultExport(format: .csv, into: out, dialect: PostgresDialect()), result, batchSize: batchSize)
         return out.string
     }
 
     private func streamedSQL(_ result: QueryResult, batchSize: Int, table: String) throws -> String {
         let out = InMemoryByteSink()
-        try feed(StreamingResultExport(format: .sql, into: out, table: table), result, batchSize: batchSize)
+        try feed(StreamingResultExport(format: .sql, into: out, table: table, dialect: PostgresDialect()), result, batchSize: batchSize)
         return out.string
     }
 
@@ -49,7 +49,7 @@ final class StreamingResultExportTests: XCTestCase {
     }
 
     func testStreamedSQLMatchesBufferedAcrossBatchSizes() throws {
-        let expected = ResultExport.inserts(sample, table: "t")
+        let expected = ResultExport.inserts(sample, table: "t", dialect: PostgresDialect())
         for batchSize in [1, 2, 3, 5, 100] {
             XCTAssertEqual(try streamedSQL(sample, batchSize: batchSize, table: "t"), expected,
                            "SQL mismatch at batchSize \(batchSize)")
@@ -61,7 +61,7 @@ final class StreamingResultExportTests: XCTestCase {
         let headerOnly = QueryResult(columns: sample.columns, rows: [])
         XCTAssertEqual(try streamedCSV(headerOnly, batchSize: 4), ResultExport.csv(headerOnly))
         XCTAssertEqual(try streamedSQL(headerOnly, batchSize: 4, table: "t"),
-                       ResultExport.inserts(headerOnly, table: "t"))
+                       ResultExport.inserts(headerOnly, table: "t", dialect: PostgresDialect()))
     }
 
     func testNoColumnsMatchesBuffered() throws {
@@ -70,14 +70,14 @@ final class StreamingResultExportTests: XCTestCase {
         let empty = QueryResult(columns: [], rows: [])
         XCTAssertEqual(try streamedCSV(empty, batchSize: 4), ResultExport.csv(empty))
         XCTAssertEqual(try streamedSQL(empty, batchSize: 4, table: "t"),
-                       ResultExport.inserts(empty, table: "t"))
+                       ResultExport.inserts(empty, table: "t", dialect: PostgresDialect()))
     }
 
     func testSingleRow() throws {
         let one = QueryResult(columns: sample.columns, rows: [[Cell("1"), Cell("only")]])
         XCTAssertEqual(try streamedCSV(one, batchSize: 1), ResultExport.csv(one))
         XCTAssertEqual(try streamedSQL(one, batchSize: 1, table: "t"),
-                       ResultExport.inserts(one, table: "t"))
+                       ResultExport.inserts(one, table: "t", dialect: PostgresDialect()))
     }
 
     // MARK: Progress
@@ -86,7 +86,7 @@ final class StreamingResultExportTests: XCTestCase {
     /// status bar counts up as a long export runs.
     func testProgressReportsRunningTotalsPerBatch() throws {
         let out = InMemoryByteSink()
-        let exporter = StreamingResultExport(format: .csv, into: out)
+        let exporter = StreamingResultExport(format: .csv, into: out, dialect: PostgresDialect())
         let reports = Reports()
         exporter.onProgress = { reports.append($0) }
         try feed(exporter, sample, batchSize: 2)
@@ -101,7 +101,7 @@ final class StreamingResultExportTests: XCTestCase {
 
     /// A result with no rows never reports: there is no batch to report on.
     func testProgressStaysSilentWithoutRows() throws {
-        let exporter = StreamingResultExport(format: .csv, into: InMemoryByteSink())
+        let exporter = StreamingResultExport(format: .csv, into: InMemoryByteSink(), dialect: PostgresDialect())
         let reports = Reports()
         exporter.onProgress = { reports.append($0) }
         try feed(exporter, QueryResult(columns: sample.columns, rows: []), batchSize: 4)
@@ -115,7 +115,7 @@ final class StreamingResultExportTests: XCTestCase {
     /// makes `export` discard the partial file.
     func testCancellationStopsAtTheNextBatch() throws {
         let out = InMemoryByteSink()
-        let exporter = StreamingResultExport(format: .csv, into: out)
+        let exporter = StreamingResultExport(format: .csv, into: out, dialect: PostgresDialect())
         let stop = Flag()
         exporter.shouldCancel = { stop.isSet }
 
@@ -134,7 +134,7 @@ final class StreamingResultExportTests: XCTestCase {
     /// The check runs before formatting, so a stop set before the first batch writes
     /// no data rows at all (the header is already out from `begin`).
     func testCancellationBeforeTheFirstBatchWritesNoRows() throws {
-        let exporter = StreamingResultExport(format: .csv, into: InMemoryByteSink())
+        let exporter = StreamingResultExport(format: .csv, into: InMemoryByteSink(), dialect: PostgresDialect())
         exporter.shouldCancel = { true }
         try exporter.begin(columns: sample.columns)
         XCTAssertThrowsError(try exporter.write(sample.rows))
@@ -158,5 +158,22 @@ final class StreamingResultExportTests: XCTestCase {
         }
         var rows: [Int] { lock.withLock { summaries.map(\.rows) } }
         var bytes: [Int] { lock.withLock { summaries.map(\.bytes) } }
+    }
+
+    func testStreamedJSONMatchesBufferedAcrossBatchSizes() throws {
+        let tricky = QueryResult(
+            columns: [ColumnDescriptor(name: "id", typeName: "int"), ColumnDescriptor(name: "id", typeName: "int"),
+                      ColumnDescriptor(name: "a \"b\"", typeName: "text")],
+            rows: [[Cell("1"), Cell("2"), Cell("\u{1}\t\\ č 👍🏽 \r\n/")], [Cell("3"), Cell(nil), Cell("")]])
+        for result in [sample, tricky, QueryResult(columns: sample.columns, rows: [])] {
+            for batchSize in [1, 2, 100] {
+                let out = InMemoryByteSink()
+                try feed(StreamingResultExport(format: .json, into: out, dialect: PostgresDialect()), result, batchSize: batchSize)
+                XCTAssertEqual(out.string, ResultExport.json(result))
+            }
+        }
+        let parsed = try JSONSerialization.jsonObject(with: Data(ResultExport.json(tricky).utf8)) as? [NSDictionary]
+        XCTAssertEqual(parsed, [["id": "1", "id_2": "2", "a \"b\"": "\u{1}\t\\ č 👍🏽 \r\n/"],
+                                ["id": "3", "id_2": NSNull(), "a \"b\"": ""]])
     }
 }

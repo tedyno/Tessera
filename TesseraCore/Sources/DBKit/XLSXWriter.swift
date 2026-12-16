@@ -14,8 +14,22 @@ public enum XLSXWriter {
         }
     }
 
+    /// What one Excel sheet holds, its header row not counted. A longer sheet opens as
+    /// a damaged file.
+    public static let maxRows = 1_048_575
+    /// The longest text Excel accepts in a cell; the rest is cut off.
+    static let maxCellLength = 32_767
+
+    public struct TooManyRows: Error, CustomStringConvertible {
+        public init() {}
+        public var description: String {
+            "An Excel sheet holds at most \(maxRows) rows. Export the result as CSV instead."
+        }
+    }
+
     public static func workbook(from result: QueryResult,
                                 sheetName: String = "Results") throws -> Data {
+        guard result.rows.count <= maxRows else { throw TooManyRows() }
         var zip = ZipBuilder()
         zip.add(path: "[Content_Types].xml", contents: contentTypes)
         zip.add(path: "_rels/.rels", contents: rootRelationships)
@@ -60,7 +74,8 @@ public enum XLSXWriter {
 
     /// An inline string cell — avoids maintaining a shared-strings table.
     private static func cell(reference: String, text: String) -> String {
-        "<c r=\"\(reference)\" t=\"inlineStr\"><is><t xml:space=\"preserve\">\(escape(text))</t></is></c>"
+        let fitting = text.utf16.count <= maxCellLength ? text : String(decoding: text.utf16.prefix(maxCellLength), as: UTF16.self)
+        return "<c r=\"\(reference)\" t=\"inlineStr\"><is><t xml:space=\"preserve\">\(escape(fitting))</t></is></c>"
     }
 
     /// The value to write as a real number, or nil to keep it as text. Excel stores

@@ -4,7 +4,7 @@ import XCTest
 final class SQLStatementsTests: XCTestCase {
 
     private func statement(_ sql: String, cursor: Int) -> String? {
-        if case .statement(let s) = SQLStatements.resolve(sql: sql, cursor: cursor) { return s }
+        if case .statement(let s) = SQLStatements.resolve(sql: sql, cursor: cursor, syntax: .postgres) { return s }
         return nil
     }
 
@@ -44,7 +44,7 @@ final class SQLStatementsTests: XCTestCase {
     func testSubselectIsAmbiguous() {
         let sql = "SELECT * FROM (SELECT id FROM t) sub"
         let inside = (sql as NSString).range(of: "id").location
-        if case .ambiguous(let choice) = SQLStatements.resolve(sql: sql, cursor: inside) {
+        if case .ambiguous(let choice) = SQLStatements.resolve(sql: sql, cursor: inside, syntax: .postgres) {
             XCTAssertEqual(choice.subselect, "SELECT id FROM t")
         } else {
             XCTFail("expected ambiguous subselect")
@@ -53,68 +53,57 @@ final class SQLStatementsTests: XCTestCase {
 }
 
 /// The editor computes the split once per edit and resolves the caret against it,
-/// so the ranges have to mean exactly what the single-cursor lookup used to.
-final class SQLStatementRangesTests: XCTestCase {
-    func testSplitsOnTopLevelSemicolons() {
-        let sql = "SELECT 1; SELECT 2"
-        let ranges = SQLStatements.statementNSRanges(sql: sql)
-        XCTAssertEqual(ranges.map { (sql as NSString).substring(with: $0) },
-                       ["SELECT 1", " SELECT 2"])
+/// so it has to point at exactly what ⌘↩ would run.
+final class SQLStatementOutlineTests: XCTestCase {
+    private func highlighted(_ sql: String, at cursor: Int) -> String? {
+        SQLStatements.outline(of: sql, syntax: .postgres).range(at: cursor)
+            .map { (sql as NSString).substring(with: $0).trimmingCharacters(in: .whitespacesAndNewlines) }
     }
 
-    func testSemicolonsInsideStringsAndCommentsDoNotSplit() {
-        let sql = "SELECT ';', 1 -- and; a comment\n; SELECT 2"
-        let ranges = SQLStatements.statementNSRanges(sql: sql)
-        XCTAssertEqual(ranges.count, 2)
-        XCTAssertEqual((sql as NSString).substring(with: ranges[0]),
-                       "SELECT ';', 1 -- and; a comment\n")
-    }
-
-    func testEscapedQuoteKeepsTheLiteralOpen() {
-        let sql = "SELECT 'it''s; fine'; SELECT 2"
-        XCTAssertEqual(SQLStatements.statementNSRanges(sql: sql).count, 2)
+    func testCountsStatementsWithCode() {
+        func count(_ sql: String) -> Int { SQLStatements.outline(of: sql, syntax: .postgres).statementCount }
+        XCTAssertEqual(count("SELECT 1; SELECT 2"), 2)
+        XCTAssertEqual(count("SELECT 1;\n-- nothing more"), 1)
+        XCTAssertEqual(count("SELECT ';', 1 -- and; a comment\n; SELECT 2"), 2)
+        XCTAssertEqual(count("SELECT 'it''s; fine'; SELECT 2"), 2)
+        XCTAssertEqual(count(""), 0)
     }
 
     func testCursorJustAfterASemicolonBelongsToTheStatementThatEnded() {
-        let sql = "SELECT 1; SELECT 2"
-        let ranges = SQLStatements.statementNSRanges(sql: sql)
-        let range = SQLStatements.statement(at: 9, in: ranges)   // right after the ';'
-        XCTAssertEqual(range.map { (sql as NSString).substring(with: $0) }, "SELECT 1")
-    }
-
-    /// Past the final `;` the caret still belongs to the statement that just
-    /// ended — but an empty one (two semicolons in a row) has nothing to point at.
-    func testCursorPastATrailingSemicolonResolvesToTheStatementThatEnded() {
-        let sql = "SELECT 1;"
-        let ranges = SQLStatements.statementNSRanges(sql: sql)
-        XCTAssertEqual(SQLStatements.statement(at: 9, in: ranges).map { (sql as NSString).substring(with: $0) },
-                       "SELECT 1")
-    }
-
-    func testAnEmptyStatementHasNoRange() {
-        let sql = "SELECT 1;;"
-        let ranges = SQLStatements.statementNSRanges(sql: sql)
-        XCTAssertNil(SQLStatements.statement(at: 10, in: ranges))
+        XCTAssertEqual(highlighted("SELECT 1; SELECT 2", at: 9), "SELECT 1")
+        XCTAssertEqual(highlighted("SELECT 1;", at: 9), "SELECT 1")
+        XCTAssertEqual(highlighted("SELECT 1;;", at: 10), "SELECT 1")
     }
 
     /// Offsets are what the text view indexes with, so a character outside the BMP
     /// has to count as the two UTF-16 units it really is.
     func testOffsetsAreUTF16NotCharacters() {
-        let sql = "SELECT '🎉'; SELECT 2"
-        let ranges = SQLStatements.statementNSRanges(sql: sql)
-        XCTAssertEqual(ranges.map { (sql as NSString).substring(with: $0) },
-                       ["SELECT '🎉'", " SELECT 2"])
+        let sql = "SELECT '🎉🎉🎉'; SELECT 2"
+        let second = (sql as NSString).range(of: "SELECT 2").location
+        XCTAssertEqual(highlighted(sql, at: second), "SELECT 2")
+        XCTAssertEqual(SQLStatements.resolve(sql: sql, cursor: second, syntax: .postgres), .statement("SELECT 2"))
     }
 
-    /// The whole point of the split: it must agree with the lookup the editor and
-    /// ⌘↩ used before, for every caret position in a mixed document.
-    func testAgreesWithTheSingleCursorLookupEverywhere() {
-        let sql = "SELECT 'a;b' -- x;\n, 2; UPDATE t SET c = 1 WHERE id = 3;\n\nSELECT 4"
-        let ranges = SQLStatements.statementNSRanges(sql: sql)
+    /// The highlight must name the statement ⌘↩ runs, for every caret position.
+    func testAgreesWithTheRunTargetEverywhere() {
+        let sql = "SELECT 'a;b' -- x;\r\n, 2; UPDATE t SET c = 1 WHERE id = 3;\n\nSELECT 4;\n\n"
         for cursor in 0...(sql as NSString).length {
-            XCTAssertEqual(SQLStatements.statement(at: cursor, in: ranges),
-                           SQLStatements.statementNSRange(sql: sql, utf16Cursor: cursor),
-                           "cursor \(cursor)")
+            guard case .statement(let target) = SQLStatements.resolve(sql: sql, cursor: cursor, syntax: .postgres)
+            else { XCTFail("ambiguous at \(cursor)"); continue }
+            XCTAssertEqual(highlighted(sql, at: cursor), target, "cursor \(cursor)")
         }
+    }
+
+    /// With nothing of its own under the caret the run must not fall back to the
+    /// whole editor, where a DELETE may be waiting.
+    func testBlankLineAfterTheLastStatementRunsOnlyThat() {
+        let sql = "DELETE FROM t;\nSELECT 1;\n\n"
+        XCTAssertEqual(SQLStatements.resolve(sql: sql, cursor: (sql as NSString).length, syntax: .postgres),
+                       .statement("SELECT 1"))
+    }
+
+    func testLineCommentEndsAtCRLF() {
+        let sql = "-- note;\r\nSELECT 1; SELECT 2"
+        XCTAssertEqual(SQLStatements.outline(of: sql, syntax: .postgres).statementCount, 2)
     }
 }

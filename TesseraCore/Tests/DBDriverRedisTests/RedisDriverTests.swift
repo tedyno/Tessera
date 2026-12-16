@@ -315,4 +315,75 @@ final class RedisDriverTests: XCTestCase {
         let tree = try await driver.fetchSchema()
         XCTAssertEqual(tree.databaseName, "db3")
     }
+
+    // MARK: Sessions
+
+    func testMultiAndSelectBelongToTheirOwnSession() async throws {
+        let driver = try await makeDriverOrSkip()
+        let console = try await driver.dedicatedSession(readOnly: false)
+        _ = try await console.execute("SELECT 9", maxRows: nil)
+        _ = try await console.execute("MULTI", maxRows: nil)
+        _ = try await console.execute("SET tessera:test:session 1", maxRows: nil)
+        var state = await console.transactionState()
+        XCTAssertEqual(state, .open)
+        let outside = try await driver.execute("EXISTS tessera:test:session", maxRows: nil)
+        XCTAssertEqual(outside.rows, [[Cell("0")]])
+        _ = try await console.execute("DISCARD", maxRows: nil)
+        state = await console.transactionState()
+        XCTAssertEqual(state, .none)
+        await console.close()
+        await driver.close()
+    }
+
+    func testReadOnlySessionRefusesWrites() async throws {
+        let driver = try await makeDriverOrSkip()
+        let session = try await driver.dedicatedSession(readOnly: true)
+        do {
+            _ = try await session.execute("SET tessera:test:session 1", maxRows: nil)
+            XCTFail("expected a refusal")
+        } catch DatabaseError.unsupported {}
+        let read = try await session.execute("EXISTS tessera:test:session", maxRows: nil)
+        XCTAssertEqual(read.rows, [[Cell("0")]])
+        await session.close()
+        await driver.close()
+    }
+
+    func testDroppedConnectionIsReopenedUnlessItHeldState() async throws {
+        let driver = try await makeDriverOrSkip()
+        let console = try await driver.dedicatedSession(readOnly: false)
+        func drop() async throws {
+            let id = try await console.execute("CLIENT ID", maxRows: nil).rows[0][0].text!
+            _ = try await driver.execute("CLIENT KILL ID \(id)", maxRows: nil)
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        try await drop()
+        let pong = try await console.execute("PING", maxRows: nil)
+        XCTAssertEqual(pong.rows, [[Cell("PONG")]])
+        _ = try await console.execute("SELECT 9", maxRows: nil)
+        try await drop()
+        do {
+            _ = try await console.execute("PING", maxRows: nil)
+            XCTFail("going back to database 0 must be reported")
+        } catch DatabaseError.sessionLost {}
+        let again = try await console.execute("PING", maxRows: nil)
+        XCTAssertEqual(again.rows, [[Cell("PONG")]])
+        await console.close()
+        await driver.close()
+    }
+
+    func testCancelFreesTheCallerAndReconnects() async throws {
+        let driver = try await makeDriverOrSkip()
+        let start = ContinuousClock.now
+        let running = Task { try await driver.execute(#"EVAL "local n = 0; while n < 2e8 do n = n + 1 end; return n" 0"#, maxRows: nil) }
+        try await Task.sleep(for: .milliseconds(200))
+        running.cancel()
+        do {
+            _ = try await running.value
+            XCTFail("expected a cancellation")
+        } catch DatabaseError.cancelled {}
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(1))
+        let pong = try await driver.execute("PING", maxRows: nil)
+        XCTAssertEqual(pong.rows, [[Cell("PONG")]])
+        await driver.close()
+    }
 }

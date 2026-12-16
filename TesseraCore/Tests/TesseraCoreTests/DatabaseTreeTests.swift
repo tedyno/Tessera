@@ -64,4 +64,15 @@ final class DatabaseTreeTests: XCTestCase {
                        [ForeignKeyTarget(schema: "public", table: "employees",
                                          column: "manager_id")])
     }
+
+    func testPrimaryKeyColumnsFollowTheIndex() {
+        let columns = [SchemaColumn(name: "id", dataType: "int", isPrimaryKey: true),
+                       SchemaColumn(name: "tenant", dataType: "int", isPrimaryKey: true),
+                       SchemaColumn(name: "name", dataType: "text")]
+        let key = SchemaIndex(name: "t_pkey", columns: ["tenant", "id"], isUnique: true)
+        let other = SchemaIndex(name: "t_name", columns: ["id", "tenant"], isUnique: false)
+        XCTAssertEqual(SchemaTable(name: "t", columns: columns, indexes: [other, key]).primaryKeyColumns, ["tenant", "id"])
+        XCTAssertEqual(SchemaTable(name: "t", columns: columns).primaryKeyColumns, ["id", "tenant"])
+        XCTAssertEqual(SchemaTable(name: "t", columns: [columns[2]]).primaryKeyColumns, [])
+    }
 }

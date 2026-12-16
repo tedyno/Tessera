@@ -25,7 +25,7 @@ final class MySQLTypeNameTests: XCTestCase {
     func testTextualWireTypesMapToFriendlyNonNumericNames() {
         let textual: [(MySQLProtocol.DataType, String)] = [
             (.varchar, "varchar"), (.varString, "varchar"), (.string, "char"),
-            (.blob, "blob"), (.json, "json"), (.datetime, "datetime"),
+            (.blob, "text"), (.json, "json"), (.datetime, "datetime"),
             (.timestamp, "timestamp"), (.date, "date"), (.time, "time"),
             (.enum, "enum"), (.set, "set"), (.bit, "bit"),
         ]
@@ -34,5 +34,20 @@ final class MySQLTypeNameTests: XCTestCase {
             XCTAssertFalse(SQLTypes.isNumeric(expected),
                            "\(expected) must not count as numeric")
         }
+    }
+
+    func testBinaryColumnsShareTheWireTypesOfTextOnes() {
+        for (wire, text, binary) in [(MySQLProtocol.DataType.blob, "text", "blob"), (.longBlob, "longtext", "longblob"),
+                                     (.string, "char", "binary"), (.varString, "varchar", "varbinary")] {
+            XCTAssertEqual(MySQLDriver.typeName(for: wire), text)
+            XCTAssertEqual(MySQLDriver.typeName(for: wire, isBinary: true), binary)
+        }
+    }
+
+    func testServerModeDecidesHowLiteralsAreRead() {
+        let standard = MySQLDriver.syntax(kind: .mysql, sqlMode: "STRICT_TRANS_TABLES")
+        XCTAssertTrue(standard.backslashEscapes && standard.doubleQuotesAreStrings)
+        let ansi = MySQLDriver.syntax(kind: .mariadb, sqlMode: "ANSI_QUOTES,NO_BACKSLASH_ESCAPES")
+        XCTAssertFalse(ansi.backslashEscapes || ansi.doubleQuotesAreStrings)
     }
 }

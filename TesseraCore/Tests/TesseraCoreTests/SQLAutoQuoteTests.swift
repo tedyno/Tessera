@@ -18,7 +18,7 @@ final class SQLAutoQuoteTests: XCTestCase {
     }
 
     private func quoted(_ sql: String) -> String {
-        SQLAutoQuote.quoted(sql, scope: scope)
+        SQLAutoQuote.quoted(sql, scope: scope, dialect: PostgresDialect())
     }
 
     // MARK: Quoting
@@ -162,19 +162,19 @@ final class SQLAutoQuoteTests: XCTestCase {
 
     func testStatementWhereIsQuoted() {
         let sql = "SELECT * FROM users WHERE name = John"
-        XCTAssertEqual(SQLAutoQuote.quoted(sql, scope: statementScope(sql)),
+        XCTAssertEqual(SQLAutoQuote.quoted(sql, scope: statementScope(sql), dialect: PostgresDialect()),
                        "SELECT * FROM users WHERE name = 'John'")
     }
 
     func testStatementAliasedComparisonIsQuoted() {
         let sql = "SELECT * FROM users u JOIN orders o ON o.user_id = u.id WHERE o.state = open"
-        XCTAssertEqual(SQLAutoQuote.quoted(sql, scope: statementScope(sql)),
+        XCTAssertEqual(SQLAutoQuote.quoted(sql, scope: statementScope(sql), dialect: PostgresDialect()),
                        "SELECT * FROM users u JOIN orders o ON o.user_id = u.id WHERE o.state = 'open'")
     }
 
     func testStatementJoinConditionIsNotTouched() {
         let sql = "SELECT * FROM users u JOIN orders o ON o.user_id = u.id"
-        XCTAssertEqual(SQLAutoQuote.quoted(sql, scope: statementScope(sql)), sql)
+        XCTAssertEqual(SQLAutoQuote.quoted(sql, scope: statementScope(sql), dialect: PostgresDialect()), sql)
     }
 
     func testWritesAreNeverTouched() {
@@ -193,14 +193,14 @@ final class SQLAutoQuoteTests: XCTestCase {
 
     func testStatementOutsideScopeIsUntouched() {
         let sql = "SELECT * FROM unknown_table WHERE name = John"
-        XCTAssertEqual(SQLAutoQuote.quoted(sql, scope: statementScope(sql)), sql)
+        XCTAssertEqual(SQLAutoQuote.quoted(sql, scope: statementScope(sql), dialect: PostgresDialect()), sql)
     }
 
     // MARK: Valid statements must reach the server exactly as typed
 
     private func assertRunsAsTyped(_ statements: [String], line: UInt = #line) {
         for sql in statements {
-            XCTAssertEqual(SQLAutoQuote.quoted(sql, scope: statementScope(sql)), sql, line: line)
+            XCTAssertEqual(SQLAutoQuote.quoted(sql, scope: statementScope(sql), dialect: PostgresDialect()), sql, line: line)
         }
     }
 
@@ -279,7 +279,7 @@ final class SQLAutoQuoteTests: XCTestCase {
              "SELECT * FROM users JOIN orders USING (id) WHERE state = 'open' FOR UPDATE"),
         ]
         for (sql, expected) in cases {
-            XCTAssertEqual(SQLAutoQuote.quoted(sql, scope: statementScope(sql)), expected)
+            XCTAssertEqual(SQLAutoQuote.quoted(sql, scope: statementScope(sql), dialect: PostgresDialect()), expected)
         }
     }
 

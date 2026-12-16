@@ -71,16 +71,31 @@ public struct SchemaTable: Codable, Sendable, Hashable, Identifiable {
     /// display only (sidebar badge), never exact. Optional so cached trees from
     /// before this field decode unchanged.
     public var approximateRowCount: Int?
+    /// The server's own identifier for the table (Postgres OID), which ties a result
+    /// back to it without guessing from names.
+    public var serverID: UInt32?
+    /// A view whose rows are stored (Postgres). Nil otherwise.
+    public var isMaterialized: Bool?
 
     public var id: String { name }
 
+    /// The primary key's columns in the order its index has them, so that sorting by
+    /// them can walk the index instead of sorting the table.
+    public var primaryKeyColumns: [String] {
+        let keys = columns.filter(\.isPrimaryKey).map(\.name)
+        return indexes.first { $0.isUnique && $0.columns.count == keys.count && Set($0.columns) == Set(keys) }?
+            .columns ?? keys
+    }
+
     public init(name: String, kind: Kind = .table, columns: [SchemaColumn] = [],
-                indexes: [SchemaIndex] = [], approximateRowCount: Int? = nil) {
+                indexes: [SchemaIndex] = [], approximateRowCount: Int? = nil,
+                serverID: UInt32? = nil) {
         self.name = name
         self.kind = kind
         self.columns = columns
         self.indexes = indexes
         self.approximateRowCount = approximateRowCount
+        self.serverID = serverID
     }
 }
 

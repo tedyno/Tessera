@@ -53,34 +53,18 @@ public enum SQLBatch {
     /// runs, split on statement boundaries. A selection that lands inside a single
     /// statement yields that one fragment, which keeps "select a bit and run it"
     /// working exactly as it does today.
-    public static func statements(in sql: String, selectedUTF16Range range: NSRange) -> [String] {
+    public static func statements(in sql: String, selectedUTF16Range range: NSRange,
+                                  syntax: SQLSyntax) -> [String] {
         guard range.length > 0, let swiftRange = Range(range, in: sql) else { return [] }
-        return statements(inSelection: String(sql[swiftRange]))
-    }
-
-    /// Split of an already-extracted selection. Blank fragments — what a trailing
-    /// `;` or a stray comment leaves behind — are dropped, so a tidy script does not
-    /// produce a phantom final step.
-    public static func statements(inSelection text: String) -> [String] {
-        SQLScript.statements(in: text)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !isBlank($0) }
+        return SQLScript.statements(in: String(sql[swiftRange]), syntax: syntax)
     }
 
     /// Numbered steps for a selection, ready to confirm and run.
-    public static func steps(in sql: String, selectedUTF16Range range: NSRange) -> [SQLBatchStep] {
-        statements(in: sql, selectedUTF16Range: range).enumerated().map {
+    public static func steps(in sql: String, selectedUTF16Range range: NSRange,
+                             syntax: SQLSyntax) -> [SQLBatchStep] {
+        statements(in: sql, selectedUTF16Range: range, syntax: syntax).enumerated().map {
             SQLBatchStep(number: $0.offset + 1, sql: $0.element)
         }
-    }
-
-    /// A statement that is only whitespace or comments would run as an empty
-    /// command; masking the comments first is what distinguishes `-- note` from a
-    /// real statement that merely starts with one.
-    static func isBlank(_ statement: String) -> Bool {
-        let bare = SQLText.maskLiteralsAndComments(statement)
-            .replacingOccurrences(of: ";", with: "")
-        return bare.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     /// One condensed line for the batch list: runs of whitespace collapsed, so a

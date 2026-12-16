@@ -1,21 +1,20 @@
 import Foundation
 
-/// A `RowSink` that formats streamed rows into CSV or SQL `INSERT` bytes as they
+/// A `RowSink` that formats streamed rows into CSV, JSON or SQL `INSERT` bytes as they
 /// arrive, so exporting a huge result stays at constant memory. The output is
 /// byte-for-byte identical to the buffered `ResultExport` for the same rows, so a
 /// result exports the same whether it fit in memory or had to be streamed.
-///
-/// JSON is intentionally not offered here: the buffered path pretty-prints via
-/// `JSONSerialization`, whose exact whitespace can't be reproduced incrementally.
 public final class StreamingResultExport: RowSink, @unchecked Sendable {
-    public enum Format: Sendable { case csv, sql }
+    public enum Format: Sendable { case csv, json, sql }
 
     private let format: Format
     private let sink: ByteSink
     private let table: String
+    private let dialect: any SQLDialect
 
     private var columns: [ColumnDescriptor] = []
     private var columnList = ""     // precomputed `INSERT` column list
+    private var keys: [String] = [] // JSON object keys, already escaped
     private var skip = false        // SQL with no columns emits nothing
     private var wroteFirstRow = false
     /// Number of data rows written, for callers that report an export summary.
@@ -33,11 +32,12 @@ public final class StreamingResultExport: RowSink, @unchecked Sendable {
     /// removes the partial file on its way out.
     public var shouldCancel: (@Sendable () -> Bool)?
 
-    /// `table` names the target of generated `INSERT` statements (ignored for CSV).
-    public init(format: Format, into sink: ByteSink, table: String = "table") {
+    /// `table` names the target of generated `INSERT` statements (ignored elsewhere).
+    public init(format: Format, into sink: ByteSink, table: String? = nil, dialect: any SQLDialect) {
         self.format = format
         self.sink = sink
-        self.table = table
+        self.table = table ?? dialect.quote("table")
+        self.dialect = dialect
     }
 
     public func begin(columns: [ColumnDescriptor]) throws {
@@ -47,10 +47,12 @@ public final class StreamingResultExport: RowSink, @unchecked Sendable {
             // Header row, no trailing newline — rows prepend their own separator.
             let header = columns.map { ResultExport.escapeCSV($0.name) }.joined(separator: ",")
             try emit(header)
+        case .json:
+            keys = ResultExport.uniqueKeys(columns).map(ResultExport.jsonString)
         case .sql:
             // Mirror `ResultExport.inserts`: an empty column set produces nothing.
             skip = columns.isEmpty
-            columnList = columns.map(\.name).joined(separator: ", ")
+            columnList = columns.map { dialect.quoteIfNeeded($0.name) }.joined(separator: ", ")
         }
     }
 
@@ -66,10 +68,13 @@ public final class StreamingResultExport: RowSink, @unchecked Sendable {
                     return ResultExport.escapeCSV(text ?? "")
                 }.joined(separator: ",")
                 try emit("\n" + fields)   // every data row follows the header/prior row
+            case .json:
+                try emit((wroteFirstRow ? ",\n" : "[\n") + ResultExport.jsonObject(row, keys: keys))
+                wroteFirstRow = true
             case .sql:
                 let values = columns.enumerated().map { index, column -> String in
                     let text = index < row.count ? row[index].text : nil
-                    return SQLTypes.literal(text, typeName: column.typeName)
+                    return SQLTypes.literal(text, typeName: column.typeName, dialect: dialect)
                 }.joined(separator: ", ")
                 let statement = "INSERT INTO \(table) (\(columnList)) VALUES (\(values));"
                 try emit(wroteFirstRow ? "\n" + statement : statement)
@@ -79,7 +84,9 @@ public final class StreamingResultExport: RowSink, @unchecked Sendable {
         onProgress?(Summary(rows: rowCount, bytes: byteCount))
     }
 
-    public func finish() throws {}
+    public func finish() throws {
+        if format == .json { try emit(wroteFirstRow ? "\n]" : "[]") }
+    }
 
     private func emit(_ text: String) throws {
         let data = Data(text.utf8)
@@ -100,7 +107,7 @@ public extension StreamingResultExport {
     /// report how far a long export has got; `shouldCancel` is polled just as often
     /// and aborts the export, leaving the destination file untouched.
     static func export(_ sql: String, from driver: DatabaseDriver, format: Format,
-                       table: String = "table", to url: URL,
+                       table: String? = nil, dialect: any SQLDialect, to url: URL,
                        batchSize: Int = 1000,
                        onProgress: (@Sendable (Summary) -> Void)? = nil,
                        shouldCancel: (@Sendable () -> Bool)? = nil) async throws -> Summary {
@@ -108,7 +115,7 @@ public extension StreamingResultExport {
             .appendingPathComponent(".\(url.lastPathComponent).partial")
         try? FileManager.default.removeItem(at: temp)   // clear a stale partial
         let sink = try FileByteSink(creatingAt: temp)
-        let exporter = StreamingResultExport(format: format, into: sink, table: table)
+        let exporter = StreamingResultExport(format: format, into: sink, table: table, dialect: dialect)
         exporter.onProgress = onProgress
         exporter.shouldCancel = shouldCancel
         do {
