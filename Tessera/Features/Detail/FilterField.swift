@@ -12,6 +12,7 @@ struct FilterField: NSViewRepresentable {
     @Binding var text: String
     /// The table the filter runs against, so completion is scoped to its columns.
     var table: String?
+    var schema: String?
     /// The session's cached schema-aware completion engine (nil = names only).
     /// Built once per schema generation by `ConnectionSession` — this field must
     /// not rebuild it per keystroke.
@@ -65,6 +66,7 @@ struct FilterField: NSViewRepresentable {
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let textView = context.coordinator.textView else { return }
         context.coordinator.table = table
+        context.coordinator.schema = schema
         context.coordinator.columns = columns
         context.coordinator.completionEngine = completion
         context.coordinator.onSubmit = onSubmit
@@ -77,13 +79,14 @@ struct FilterField: NSViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(text: $text, table: table, completion: completion,
+        Coordinator(text: $text, table: table, schema: schema, completion: completion,
                     columns: columns, onSubmit: onSubmit)
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
         private let text: Binding<String>
         var table: String?
+        var schema: String?
         var columns: [String]
         var onSubmit: (String) -> Void
         weak var textView: NSTextView?
@@ -93,10 +96,11 @@ struct FilterField: NSViewRepresentable {
         /// `updateNSView` — a cheap struct copy, never a rebuild.
         var completionEngine: SQLCompletionEngine?
 
-        init(text: Binding<String>, table: String?, completion: SQLCompletionEngine?,
+        init(text: Binding<String>, table: String?, schema: String?, completion: SQLCompletionEngine?,
              columns: [String], onSubmit: @escaping (String) -> Void) {
             self.text = text
             self.table = table
+            self.schema = schema
             self.columns = columns
             self.onSubmit = onSubmit
             self.completionEngine = completion
@@ -112,7 +116,7 @@ struct FilterField: NSViewRepresentable {
         /// Schema-aware candidates for the caret, scoped to the filtered table.
         func completion(text: String, caret: Int, forced: Bool) -> (NSRange, [SQLCompletionItem]) {
             guard let completionEngine else { return (NSRange(location: caret, length: 0), []) }
-            let result = completionEngine.completeFilter(text: text, caret: caret, table: table,
+            let result = completionEngine.completeFilter(text: text, caret: caret, table: table, schema: schema,
                                                          fallbackColumns: columns, forced: forced)
             return (result.range, result.items)
         }

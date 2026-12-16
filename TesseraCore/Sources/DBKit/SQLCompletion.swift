@@ -48,13 +48,14 @@ public struct SQLCompletionEngine {
         let isPrimaryKey: Bool
         let isNullable: Bool
         let isIndexed: Bool
-        /// Single-column FK target (table, column), if this column references one.
-        let references: (table: String, column: String)?
+        /// Single-column FK target, if this column references one.
+        let references: ForeignKeyTarget?
         /// A key/indexed column — ranked ahead of the rest in ON/WHERE positions.
         var isKey: Bool { isPrimaryKey || isIndexed || references != nil }
     }
 
     private struct TableInfo {
+        let id: Int
         let schema: String
         let name: String
         let columns: [ColumnInfo]
@@ -63,59 +64,128 @@ public struct SQLCompletionEngine {
 
     private let dialect: any SQLDialect
     private let allTables: [TableInfo]
-    private let tableByLower: [String: TableInfo]
+    /// Same-named tables of different schemas together, the default schema's first.
+    private let tablesByLower: [String: [TableInfo]]
     private let tablesBySchemaLower: [String: [TableInfo]]
     private let schemaNames: [String]
+    private let reserved: Set<String>
 
     /// `engine` selects the dialect (keywords, quoting, schema layer); Postgres
     /// stands in until a connection is chosen.
     /// `syntax` is how the connected server reads literals, when known.
     public init(schema: DatabaseTree?, engine: DatabaseKind?, syntax: SQLSyntax? = nil) {
         self.dialect = (engine ?? .postgres).dialect(syntax: syntax)
+        self.reserved = dialect.reservedWords
         var all: [TableInfo] = []
-        var byLower: [String: TableInfo] = [:]
+        var byLower: [String: [TableInfo]] = [:]
         var bySchema: [String: [TableInfo]] = [:]
         var names: [String] = []
         for namespace in schema?.schemas ?? [] {
             names.append(namespace.name)
             for table in namespace.tables {
                 let indexed = Set(table.indexes.flatMap(\.columns).map { $0.lowercased() })
-                let info = TableInfo(schema: namespace.name, name: table.name,
+                let info = TableInfo(id: all.count, schema: namespace.name, name: table.name,
                                      columns: table.columns.map {
                                          ColumnInfo(name: $0.name, type: $0.dataType,
                                                     isPrimaryKey: $0.isPrimaryKey,
                                                     isNullable: $0.isNullable,
                                                     isIndexed: $0.isPrimaryKey || indexed.contains($0.name.lowercased()),
-                                                    references: $0.references.map { ($0.table, $0.column) })
+                                                    references: $0.references)
                                      },
                                      approximateRowCount: table.approximateRowCount)
                 all.append(info)
-                byLower[table.name.lowercased()] = info
+                if Self.isDefaultSchema(namespace.name) {
+                    byLower[table.name.lowercased(), default: []].insert(info, at: 0)
+                } else {
+                    byLower[table.name.lowercased(), default: []].append(info)
+                }
                 bySchema[namespace.name.lowercased(), default: []].append(info)
             }
         }
         self.allTables = all
-        self.tableByLower = byLower
+        self.tablesByLower = byLower
         self.tablesBySchemaLower = bySchema
         self.schemaNames = names
     }
 
+    /// The schema Postgres looks in for a bare name.
+    private static func isDefaultSchema(_ name: String) -> Bool { name.lowercased() == "public" }
+
+    private func table(named name: String, schema: String? = nil) -> TableInfo? {
+        let candidates = tablesByLower[name.lowercased()] ?? []
+        guard let schema else { return candidates.first }
+        return candidates.first { $0.schema.lowercased() == schema.lowercased() }
+    }
+
     // MARK: Entry points
 
-    /// The replace range and candidates for `caret` in `text`. Returns an empty
-    /// list (and a zero-length range) inside a string literal or at the very start.
-    public func complete(text: String, caret: Int, forced: Bool) -> (range: NSRange, items: [SQLCompletionItem]) {
+    /// What surrounds the caret: the word being typed and the code in front of it.
+    private struct Position {
+        /// What a candidate replaces, an opening quote included.
+        var range: NSRange
+        var partial: String
+        /// The word was opened with a quote, so only a name fits.
+        var isQuoted = false
+        var before: [SQLCodeToken]
+        /// A parenthesis follows, so a function needs none of its own.
+        var isCall: Bool
+
+        var last: SQLCodeToken? { before.last }
+
+        /// `sales.orders.` → the names before the final dot, and where they start.
+        var qualifier: (path: [String], start: Int)? {
+            guard before.last?.isSymbol(".") == true else { return nil }
+            var path: [String] = []
+            var start = before[before.count - 1].range.lowerBound
+            var index = before.count - 1
+            while index > 0, before[index].isSymbol("."), let name = before[index - 1].name {
+                path.insert(name, at: 0)
+                start = before[index - 1].range.lowerBound
+                index -= 2
+                if index < 0 { break }
+            }
+            return (path, start)
+        }
+    }
+
+    /// Nil inside a string or a comment, where nothing is completed.
+    private func position(in text: String, caret: Int) -> Position? {
         let ns = text as NSString
-        guard caret > 0, caret <= ns.length,
-              !SQLText.isInsideStringLiteral(ns.substring(to: caret), syntax: dialect.syntax) else {
-            return (NSRange(location: caret, length: 0), [])
+        guard caret > 0, caret <= ns.length else { return nil }
+        let prefix = SQLTokens(ns.substring(to: caret), syntax: dialect.syntax)
+        guard let last = prefix.tokens.last else {
+            return Position(range: NSRange(location: caret, length: 0), partial: "", before: [], isCall: false)
+        }
+        switch last.kind {
+        case .string where !last.isClosed: return nil
+        case .comment:
+            let isLine = prefix.units[last.range.lowerBound] != 47   // "/"
+            if !last.isClosed || (isLine && last.range.upperBound == caret) { return nil }
+        default: break
+        }
+        let next = caret < ns.length ? ns.substring(with: NSRange(location: caret, length: 1)) : ""
+        if last.kind == .quotedIdentifier, !last.isClosed {
+            let open = ns.substring(with: NSRange(location: last.range.lowerBound, length: 1))
+            let closes = next == (open == "[" ? "]" : open)
+            return Position(range: NSRange(location: last.range.lowerBound,
+                                           length: caret - last.range.lowerBound + (closes ? 1 : 0)),
+                            partial: String(prefix.text(last).dropFirst()), isQuoted: true,
+                            before: prefix.code(in: 0..<last.range.lowerBound), isCall: false)
         }
         let range = SQLText.identifierRange(in: text, caret: caret)
-        let partial = range.length > 0 ? ns.substring(with: range) : ""
-        let before = ns.substring(to: range.location)
-        let (override, items) = completionItems(partial: partial, before: before,
-                                                range: range, fullText: text, forced: forced)
-        return (override ?? range, items)
+        return Position(range: range, partial: ns.substring(with: range),
+                        before: prefix.code(in: 0..<range.location), isCall: next == "(")
+    }
+
+    /// The replace range and candidates for `caret` in `text`. Returns an empty
+    /// list (and a zero-length range) inside a string or comment or at the very start.
+    public func complete(text: String, caret: Int, forced: Bool) -> (range: NSRange, items: [SQLCompletionItem]) {
+        guard let position = position(in: text, caret: caret) else {
+            return (NSRange(location: caret, length: 0), [])
+        }
+        let (override, items) = completionItems(at: position, context: context(of: text, caret: caret),
+                                                forced: forced)
+        return (override ?? position.range, items)
     }
 
     /// Completion for the data grid's standalone WHERE filter, evaluated against one
@@ -125,29 +195,25 @@ public struct SQLCompletionEngine {
     /// as plain names. Reuses the editor's ranking so the filter feels identical.
     /// Clause-structure keywords (SELECT / FROM / JOIN / …) and other tables are
     /// deliberately excluded: a WHERE fragment can't use them.
-    public func completeFilter(text: String, caret: Int, table: String?,
+    public func completeFilter(text: String, caret: Int, table: String?, schema: String? = nil,
                                fallbackColumns: [String] = [], forced: Bool)
         -> (range: NSRange, items: [SQLCompletionItem]) {
-        let ns = text as NSString
-        guard caret > 0, caret <= ns.length,
-              !SQLText.isInsideStringLiteral(ns.substring(to: caret), syntax: dialect.syntax) else {
+        guard let position = position(in: text, caret: caret) else {
             return (NSRange(location: caret, length: 0), [])
         }
-        let range = SQLText.identifierRange(in: text, caret: caret)
-        let partial = range.length > 0 ? ns.substring(with: range) : ""
-        let before = ns.substring(to: range.location)
-        let trimmed = before.trimmingCharacters(in: .whitespacesAndNewlines)
+        let range = position.range
+        let partial = position.partial
         let query = partial.lowercased()
-        let tableInfo = table.flatMap { tableByLower[$0.lowercased()] }
+        let tableInfo = table.flatMap { self.table(named: $0, schema: schema) ?? self.table(named: $0) }
         var pool: [(item: SQLCompletionItem, priority: Int)] = []
 
-        if trimmed.hasSuffix(".") {
+        if position.last?.isSymbol(".") == true {
             // `col.` — a qualified reference. Offer the named table's columns (or the
             // filtered table's, when the qualifier is its own name); a decimal like
             // `1.` is not a qualifier.
-            let qualifier = Self.lastIdentifier(in: String(trimmed.dropLast())).lowercased()
-            guard let first = qualifier.first, !first.isNumber else { return (range, []) }
-            let target = tableByLower[qualifier] ?? tableInfo
+            guard let path = position.qualifier?.path, let name = path.last else { return (range, []) }
+            let isOwnName = name.lowercased() == tableInfo?.name.lowercased()
+            let target = isOwnName ? tableInfo : self.table(named: name, schema: path.dropLast().last) ?? tableInfo
             pool = (target?.columns ?? []).map { (columnItem($0), 0) }
         } else {
             // Free position: stay quiet until a prefix is typed (or ⌃Space forces it).
@@ -159,7 +225,7 @@ public struct SQLCompletionEngine {
                     (SQLCompletionItem(insert: quoteIfNeeded($0), label: $0, detail: nil, kind: .column), 0)
                 }
             }
-            pool += filterKeywordPool(query: partial)
+            if !position.isQuoted { pool += filterKeywordPool(at: position) }
         }
 
         // A fully typed name means the user is done — hide the popup so Return submits
@@ -178,7 +244,9 @@ public struct SQLCompletionEngine {
         let empty = SQLAutoQuote.Scope(columnTypes: [:], identifiers: [], isStatement: true)
         guard let sources = SQLTableSources.tables(in: text, syntax: dialect.syntax) else { return empty }
         var types: [String: String] = [:]
-        var names = Set(statementContext(text).aliases.keys)
+        let tokens = SQLTokens(text, syntax: dialect.syntax)
+        var names = Set(SQLTableUses.uses(of: tokens.code(), in: tokens, reserved: reserved)
+            .compactMap { $0.alias?.lowercased() })
         for source in sources {
             // Unqualified, the search path decides between same-named tables, so
             // the names of all of them count.
@@ -207,7 +275,9 @@ public struct SQLCompletionEngine {
         let scope = SQLStatements.outline(of: text, syntax: dialect.syntax).range(at: caret)
             ?? NSRange(location: 0, length: ns.length)
         // Not after a dot: `public.users.id` names the table through its schema.
-        let pattern = "(?<![.\\w$])" + NSRegularExpression.escapedPattern(for: from) + "(?=\\.)"
+        let name = NSRegularExpression.escapedPattern(for: from)
+        let quoted = NSRegularExpression.escapedPattern(for: dialect.quote(from))
+        let pattern = "(?<![.\\w$])(?:\(name)|\(quoted))(?=\\.)"
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
         // Matched on a masked copy: `'users.csv'` is data, not a reference.
         let targets = regex.matches(in: SQLText.maskedUTF16(text, syntax: dialect.syntax), range: scope)
@@ -230,19 +300,18 @@ public struct SQLCompletionEngine {
     /// now be rewritten (`from action a` ⇒ rewrite `action.` to `a.`). Skips an
     /// alias whose token the caret is still on, so it doesn't fire mid-typing.
     public func pendingAliasRewrites(text: String, caret: Int) -> [SQLCompletionItem.Rename] {
-        let ns = text as NSString
-        let scope = SQLStatements.outline(of: text, syntax: dialect.syntax).range(at: caret)
-            ?? NSRange(location: 0, length: ns.length)
         // A table used twice keeps its name valid in one place or the other, so which
         // alias a reference meant can't be told.
-        let uses = Dictionary(grouping: tableUses(in: text, scope: scope)) { $0.table.lowercased() }
-        return uses.values.filter { $0.count == 1 }.flatMap { $0 }
-            .sorted { $0.end < $1.end }
-            .compactMap { use in
-                guard let alias = use.alias, alias.lowercased() != use.table.lowercased(),
-                      caret != use.end else { return nil }
-                return SQLCompletionItem.Rename(from: use.table, to: alias)
-            }
+        let uses = tableUses(in: text, caret: caret).uses
+        let counts = Dictionary(grouping: uses) { $0.name?.lowercased() }.mapValues(\.count)
+        let aliases = Set(uses.compactMap { $0.alias?.lowercased() })
+        return uses.compactMap { use in
+            guard let table = use.name, counts[table.lowercased()] == 1,
+                  // The name may also be what another table is called here.
+                  !aliases.contains(table.lowercased()),
+                  let alias = use.writtenAlias, caret != use.range.upperBound else { return nil }
+            return SQLCompletionItem.Rename(from: table, to: alias)
+        }
     }
 
     // MARK: Keyword pool
@@ -271,145 +340,131 @@ public struct SQLCompletionEngine {
 
     /// Filter keywords/functions as completion items (priority 1, behind columns).
     /// Adds `ILIKE` on dialects that have it (Postgres).
-    private func filterKeywordPool(query: String) -> [(item: SQLCompletionItem, priority: Int)] {
+    private func filterKeywordPool(at position: Position) -> [(item: SQLCompletionItem, priority: Int)] {
         var keywords = Self.filterKeywords
         if dialect.completionKeywords.contains("ILIKE") { keywords.insert("ILIKE", at: 5) }
-        return keywords.map { (keywordItem($0, query: query), 1) }
+        return keywordItems(keywords, at: position, priority: 1)
     }
 
     // MARK: Statement context
 
-    private static let aliasRegex = try! NSRegularExpression(
-        pattern: #"(?i)\b(from|join|update|into)\s+([`"]?[\w$]+[`"]?(?:\.[`"]?[\w$]+[`"]?)?)(?:\s+(?:as\s+)?([A-Za-z_][\w$]*))?"#)
-    /// Words that can follow a table reference but are never its alias.
-    private static let aliasStopWords: Set<String> = [
-        "where", "join", "left", "right", "inner", "outer", "cross", "full", "natural",
-        "on", "using", "group", "order", "limit", "offset", "set", "having", "union",
-        "values", "returning", "for", "window", "fetch", "as", "straight_join",
-    ]
-    /// CTE names (`WITH x AS (…)`) so the query's own derived tables are treated as
-    /// referenceable — columnless placeholders, since their columns are unknown.
-    private static let cteRegex = try! NSRegularExpression(
-        pattern: #"(?i)(?:\bwith\b|,)\s+([`"]?[A-Za-z_][\w$]*[`"]?)\s+as\s*\("#)
-
-    private func cteTables(_ text: String) -> [TableInfo] {
-        let ns = text as NSString
-        var result: [TableInfo] = []
-        var seen: Set<String> = []
-        Self.cteRegex.enumerateMatches(in: text, range: NSRange(location: 0, length: ns.length)) { match, _, _ in
-            guard let match else { return }
-            let name = ns.substring(with: match.range(at: 1))
-                .replacingOccurrences(of: "`", with: "").replacingOccurrences(of: "\"", with: "")
-            guard tableByLower[name.lowercased()] == nil, seen.insert(name.lowercased()).inserted else { return }
-            result.append(TableInfo(schema: "", name: name, columns: [], approximateRowCount: nil))
-        }
-        return result
+    /// One table the statement uses.
+    private struct Source {
+        var table: TableInfo
+        /// How its columns are written: the alias, or the table's own name.
+        var qualifier: String
+        var alias: String?
+        /// Offset past the name and alias.
+        var end: Int
+        var select: Int?
     }
 
-    /// Tables referenced by the SQL being written, plus alias → table mappings.
-    /// `extra` adds query-local tables (CTEs) to the lookup so `FROM my_cte c` resolves.
-    private func statementContext(_ text: String, extra: [TableInfo] = [])
-        -> (tables: [TableInfo], aliases: [String: TableInfo]) {
-        var lookup = tableByLower
-        for table in extra { lookup[table.name.lowercased()] = table }
-        var tables: [TableInfo] = []
-        var seen: Set<String> = []
-        var aliases: [String: TableInfo] = [:]
-        let ns = text as NSString
-        let masked = SQLText.maskedUTF16(text, syntax: dialect.syntax)
-        Self.aliasRegex.enumerateMatches(in: masked, range: NSRange(location: 0, length: ns.length)) { match, _, _ in
-            guard let match else { return }
-            let rawTable = ns.substring(with: match.range(at: 2))
-            let cleaned = rawTable.replacingOccurrences(of: "`", with: "")
-                .replacingOccurrences(of: "\"", with: "")
-            let tableName = cleaned.split(separator: ".").last.map(String.init) ?? cleaned
-            guard let info = lookup[tableName.lowercased()] else { return }
-            if seen.insert(info.name.lowercased()).inserted { tables.append(info) }
-            if match.range(at: 3).location != NSNotFound {
-                let alias = ns.substring(with: match.range(at: 3)).lowercased()
-                if !Self.aliasStopWords.contains(alias) { aliases[alias] = info }
-            }
+    private struct Context {
+        var sources: [Source] = []
+        /// `WITH` names, as tables without columns — what they return isn't known.
+        var ctes: [TableInfo] = []
+        /// `SELECT`s with a source whose columns aren't known.
+        var incompleteSelects: Set<Int?> = []
+
+        /// Each table once, however often it is used.
+        var tables: [TableInfo] {
+            var seen: Set<Int> = []
+            return sources.map(\.table).filter { seen.insert($0.id).inserted }
         }
-        return (tables, aliases)
     }
 
-    /// Every `from|join|… table [alias]` in `scope`, with the end offset of the alias
-    /// token (so a still-being-typed alias can be left alone).
-    private func tableUses(in text: String, scope: NSRange)
-        -> [(table: String, alias: String?, end: Int)] {
-        let masked = SQLText.maskedUTF16(text, syntax: dialect.syntax)
-        let ns = text as NSString
-        var out: [(table: String, alias: String?, end: Int)] = []
-        Self.aliasRegex.enumerateMatches(in: masked, range: scope) { match, _, _ in
-            guard let match else { return }
-            let rawTable = ns.substring(with: match.range(at: 2))
-                .replacingOccurrences(of: "`", with: "").replacingOccurrences(of: "\"", with: "")
-            let table = rawTable.split(separator: ".").last.map(String.init) ?? rawTable
-            var alias: String?
-            if match.range(at: 3).location != NSNotFound {
-                let word = ns.substring(with: match.range(at: 3))
-                if !Self.aliasStopWords.contains(word.lowercased()) { alias = word }
-            }
-            out.append((table, alias, match.range(at: alias == nil ? 2 : 3).upperBound))
+    /// Every table the statement at `caret` uses, and its code.
+    private func tableUses(in text: String, caret: Int) -> (uses: [SQLTableUse], code: [SQLCodeToken]) {
+        let tokens = SQLTokens(text, syntax: dialect.syntax)
+        let statements = SQLStatements.split(tokens)
+        let range = SQLStatements.runIndex(at: caret, in: statements).map { statements[$0].range }
+        let code = tokens.code(in: range)
+        return (SQLTableUses.uses(of: code, in: tokens, reserved: reserved), code)
+    }
+
+    private func context(of text: String, caret: Int) -> Context {
+        let (uses, code) = tableUses(in: text, caret: caret)
+        var context = Context()
+        for name in SQLTableUses.commonTables(of: code)
+        where table(named: name) == nil && !context.ctes.contains(where: { $0.name.lowercased() == name.lowercased() }) {
+            context.ctes.append(TableInfo(id: -1 - context.ctes.count, schema: "", name: name,
+                                          columns: [], approximateRowCount: nil))
         }
-        return out
+        for use in uses {
+            let info = use.name.flatMap { name in
+                table(named: name, schema: use.schema)
+                    ?? (use.schema == nil ? context.ctes.first { $0.name.lowercased() == name.lowercased() } : nil)
+            }
+            guard let info else {
+                context.incompleteSelects.insert(use.select)
+                continue
+            }
+            if info.columns.isEmpty { context.incompleteSelects.insert(use.select) }
+            context.sources.append(Source(table: info, qualifier: use.writtenAlias ?? quoteIfNeeded(info.name),
+                                          alias: use.alias, end: use.range.upperBound, select: use.select))
+        }
+        return context
     }
 
     // MARK: Candidates
 
     private static let tableContextKeywords: Set<String> = ["FROM", "JOIN", "INTO", "UPDATE", "TABLE"]
 
-    private func completionItems(partial: String, before: String, range: NSRange,
-                                 fullText: String, forced: Bool) -> (NSRange?, [SQLCompletionItem]) {
-        let trimmed = before.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ctes = cteTables(fullText)
-        let context = statementContext(fullText, extra: ctes)
+    private func completionItems(at position: Position, context: Context,
+                                 forced: Bool) -> (NSRange?, [SQLCompletionItem]) {
+        let partial = position.partial
+        let keyword = position.last?.keyword ?? ""
         // (candidate, priority) — lower priority sorts first within equal rank.
         var pool: [(item: SQLCompletionItem, priority: Int)] = []
 
-        if trimmed.hasSuffix(".") {
-            let qualifier = Self.lastIdentifier(in: String(trimmed.dropLast())).lowercased()
+        if position.last?.isSymbol(".") == true {
             // "1." is a decimal literal being typed, not a qualified reference.
-            guard let first = qualifier.first, !first.isNumber else { return (nil, []) }
-            if let info = context.aliases[qualifier] {
+            guard let (path, start) = position.qualifier, let name = path.last else { return (nil, []) }
+            let schema = path.dropLast().last
+            if schema == nil, let source = context.sources.first(where: { $0.alias?.lowercased() == name.lowercased() }) {
                 // Qualifier is already an alias — its columns as-is.
-                pool = info.columns.map { (columnItem($0), 0) }
-            } else if let info = tableByLower[qualifier] {
+                pool = source.table.columns.map { (columnItem($0), 0) }
+            } else if let info = context.tables.first(where: {
+                $0.name.lowercased() == name.lowercased()
+                    && (schema == nil || $0.schema.lowercased() == schema?.lowercased())
+            }) ?? table(named: name, schema: schema) {
                 // Qualifier is a table name. If the query aliased that table, a bare
                 // `table.col` is invalid SQL — rewrite it to `alias.col`, pulling the
-                // `table.` prefix into the replaced range.
-                if before.hasSuffix("."), let alias = aliasName(for: info, in: context.aliases),
-                   let expanded = Self.qualifierRange(before: before, partialLength: range.length) {
+                // `table.` prefix into the replaced range. Aliased twice, either could
+                // be meant.
+                let uses = context.sources.filter { $0.table.id == info.id }
+                if uses.count == 1, uses[0].alias != nil {
+                    let expanded = NSRange(location: start, length: position.range.upperBound - start)
                     // Return directly so an already-complete `object.id` still rewrites —
                     // the shared fully-typed guard would suppress it.
                     let q = partial.lowercased()
                     let columns = info.columns.filter {
                         q.isEmpty || $0.name.lowercased().contains(q) || Self.matchRank($0.name, query: q) != nil
                     }
-                    return (expanded, columns.map { columnItem($0, qualifiedBy: alias) })
+                    return (expanded, columns.map { columnItem($0, qualifiedBy: uses[0].qualifier) })
                 }
                 pool = info.columns.map { (columnItem($0), 0) }
-            } else if dialect.hasSchemaLayer, let tables = tablesBySchemaLower[qualifier] {
+            } else if schema == nil, dialect.hasSchemaLayer, let tables = tablesBySchemaLower[name.lowercased()] {
                 // In MySQL a "schema" is the database itself — no schema. prefix.
-                pool = tables.map { (tableItem($0, detail: nil), 0) }
+                pool = tables.map { (tableItem($0, detail: nil, qualified: false), 0) }
             } else {
                 pool = contextColumnPool(context, fallbackToAll: true)
             }
-        } else if Self.lastToken(in: before).uppercased() == "ON", !context.tables.isEmpty {
+        } else if keyword == "ON", !context.sources.isEmpty {
             // Right after a JOIN's ON: offer the foreign-key equality first, then the
             // columns of the referenced tables for a manual condition.
-            pool = joinConditionPool(context)
+            pool = joinConditionPool(context, caret: position.range.location)
             pool += contextColumnPool(context, fallbackToAll: false, keysFirst: true)
-        } else if Self.lastToken(in: before).uppercased() == "JOIN" {
+        } else if keyword == "JOIN" {
             // After JOIN: tables that link to one already in the query rank first,
             // pre-written as a full `table alias ON …` snippet; the rest follow as
             // `table alias`.
-            pool = joinTablePool(context, extra: ctes)
+            pool = joinTablePool(context)
             if dialect.hasSchemaLayer {
                 pool += schemaNames.map { (schemaItem($0), 3) }
             }
-        } else if Self.tableContextKeywords.contains(Self.lastToken(in: before).uppercased()) {
-            pool = (allTables + ctes).map { (tableItem($0, detail: tableDetail($0)), 0) }
+        } else if Self.tableContextKeywords.contains(keyword) {
+            pool = (allTables + context.ctes).map { (tableItem($0, detail: tableDetail($0)), 0) }
             if dialect.hasSchemaLayer {
                 // Only a real schema layer is worth qualifying with.
                 pool += schemaNames.map { (schemaItem($0), 1) }
@@ -419,13 +474,15 @@ public struct SQLCompletionEngine {
             // or when explicitly asked (⌃Space).
             guard !partial.isEmpty || forced else { return (nil, []) }
             pool = contextColumnPool(context, fallbackToAll: false)
-            pool += (allTables + ctes).map { (tableItem($0, detail: tableDetail($0)), 2) }
-            pool += keywordPool.map { (keywordItem($0, query: partial), 3) }
+            pool += (allTables + context.ctes).map { (tableItem($0, detail: tableDetail($0)), 2) }
+            if !position.isQuoted {
+                pool += keywordItems(keywordPool, at: position, priority: 3)
+            }
             pool += globalColumnPool(excluding: context)
             // `SELECT` with the referenced tables known: offer to expand into the
             // full column list.
-            if Self.lastToken(in: before).uppercased() == "SELECT",
-               let expansion = allColumnsItem(context) {
+            if keyword == "SELECT", let select = position.last?.range.lowerBound,
+               let expansion = allColumnsItem(context, select: select) {
                 pool.insert((expansion, 0), at: 0)
             }
         }
@@ -442,7 +499,7 @@ public struct SQLCompletionEngine {
     }
 
     /// Ranks `pool` against `query` (prefix < word-start < substring < fuzzy), breaks
-    /// ties by the caller's priority then label, drops duplicate label+detail rows,
+    /// ties by the caller's priority then label, drops duplicate rows,
     /// and caps the list. Shared by the editor and the standalone filter so both
     /// surface and order candidates identically.
     private func rankAndDedupe(_ pool: [(item: SQLCompletionItem, priority: Int)],
@@ -455,7 +512,8 @@ public struct SQLCompletionEngine {
             }
             .sorted { ($0.1, $0.2, $0.0.label.lowercased()) < ($1.1, $1.2, $1.0.label.lowercased()) }
             .compactMap { entry in
-                seen.insert(entry.0.label.lowercased() + "\u{1}" + (entry.0.detail ?? "")).inserted
+                seen.insert([entry.0.label.lowercased(), entry.0.detail ?? "", entry.0.insert]
+                    .joined(separator: "\u{1}")).inserted
                     ? entry.0 : nil
             }
             .prefix(50)
@@ -466,33 +524,30 @@ public struct SQLCompletionEngine {
     /// their type; falls back to every column when asked. `keysFirst` floats
     /// PK/FK/indexed columns above the rest (for ON/WHERE), and columns whose name
     /// appears in more than one referenced table are inserted alias-qualified.
-    private func contextColumnPool(_ context: (tables: [TableInfo], aliases: [String: TableInfo]),
-                                   fallbackToAll: Bool,
+    private func contextColumnPool(_ context: Context, fallbackToAll: Bool,
                                    keysFirst: Bool = false) -> [(item: SQLCompletionItem, priority: Int)] {
-        let usingFallback = context.tables.isEmpty && fallbackToAll
-        let tables = usingFallback ? allTables : context.tables
-        var nameCounts: [String: Int] = [:]
-        if !usingFallback {
-            for info in tables { for column in info.columns { nameCounts[column.name.lowercased(), default: 0] += 1 } }
+        if context.sources.isEmpty, fallbackToAll {
+            return allTables.flatMap { $0.columns.map { (columnItem($0), 0) } }
         }
-        return tables.flatMap { info -> [(item: SQLCompletionItem, priority: Int)] in
-            let qualifier = usingFallback ? nil : qualifier(for: info, aliases: context.aliases)
-            return info.columns.map { column in
+        var nameCounts: [String: Int] = [:]
+        for source in context.sources {
+            for column in source.table.columns { nameCounts[column.name.lowercased(), default: 0] += 1 }
+        }
+        return context.sources.flatMap { source in
+            source.table.columns.map { column in
                 let ambiguous = (nameCounts[column.name.lowercased()] ?? 0) > 1
-                let item = columnItem(column, qualifiedBy: ambiguous ? qualifier : nil)
-                let priority = keysFirst && !column.isKey ? 1 : 0
-                return (item, priority)
+                let item = columnItem(column, qualifiedBy: ambiguous ? source.qualifier : nil,
+                                      showsQualifier: ambiguous)
+                return (item, keysFirst && !column.isKey ? 1 : 0)
             }
         }
     }
 
     /// Columns of every *other* table (priority 4), annotated with their table.
-    private func globalColumnPool(
-        excluding excluded: (tables: [TableInfo], aliases: [String: TableInfo])
-    ) -> [(item: SQLCompletionItem, priority: Int)] {
-        let excludedNames = Set(excluded.tables.map { $0.name.lowercased() })
+    private func globalColumnPool(excluding context: Context) -> [(item: SQLCompletionItem, priority: Int)] {
+        let excluded = Set(context.sources.map(\.table.id))
         return allTables
-            .filter { !excludedNames.contains($0.name.lowercased()) }
+            .filter { !excluded.contains($0.id) }
             .flatMap { info in
                 info.columns.map { (columnItem($0, owningTable: info.name), 4) }
             }
@@ -500,141 +555,138 @@ public struct SQLCompletionEngine {
 
     // MARK: Smart JOIN
 
-    /// Foreign-key equalities linking `candidate` to `existing`, both directions.
+    /// Foreign keys linking `candidate` to `existing`, both directions. Each is a
+    /// relationship of its own — introspection leaves composite keys out — so they are
+    /// alternatives, never one condition.
     private func joinLinks(_ candidate: TableInfo, _ existing: TableInfo) -> [(String, String)] {
         var links: [(String, String)] = []
         for column in candidate.columns {
-            if let ref = column.references, ref.table.lowercased() == existing.name.lowercased() {
-                links.append((column.name, ref.column))
+            if let target = column.references, Self.isTarget(existing, of: target) {
+                links.append((column.name, target.column))
             }
         }
         for column in existing.columns {
-            if let ref = column.references, ref.table.lowercased() == candidate.name.lowercased() {
-                links.append((ref.column, column.name))
+            if let target = column.references, Self.isTarget(candidate, of: target) {
+                links.append((target.column, column.name))
             }
         }
         return links
     }
 
+    private static func isTarget(_ table: TableInfo, of target: ForeignKeyTarget) -> Bool {
+        target.table.lowercased() == table.name.lowercased()
+            && (target.schema.isEmpty || table.schema.isEmpty
+                || target.schema.lowercased() == table.schema.lowercased())
+    }
+
     /// A short alias from the table's initials (`order_items` → `oi`), disambiguated
-    /// against `used` by appending a number (`o`, `o2`, …).
+    /// against `used` by appending a number (`o`, `o2`, …) — also when the initials
+    /// spell a keyword, as `order_note` does.
     private func tableAlias(for table: TableInfo, used: Set<String>) -> String {
         let parts = table.name.lowercased().split(whereSeparator: { $0 == "_" })
         var base = String(parts.compactMap(\.first))
-        if base.isEmpty { base = String(table.name.lowercased().prefix(1)) }
-        if base.isEmpty { base = "t" }
-        guard used.contains(base) else { return base }
+        // `2fa_codes` has no initials that could start a name.
+        if dialect.needsQuoting(base + "2") { base = "t" }
+        var alias = base
         var suffix = 2
-        while used.contains("\(base)\(suffix)") { suffix += 1 }
-        return "\(base)\(suffix)"
-    }
-
-    /// How an already-referenced table is written in a condition: its alias if it has
-    /// one in the query, otherwise its bare name.
-    private func qualifier(for table: TableInfo, aliases: [String: TableInfo]) -> String {
-        for (alias, info) in aliases where info.name.lowercased() == table.name.lowercased() {
-            return alias
+        while used.contains(alias) || dialect.needsQuoting(alias) {
+            alias = "\(base)\(suffix)"
+            suffix += 1
         }
-        return table.name
-    }
-
-    /// The alias the query gave `table`, if any — so a bare `object.` reference to an
-    /// aliased table can be rewritten to `o.`.
-    private func aliasName(for table: TableInfo, in aliases: [String: TableInfo]) -> String? {
-        for (alias, info) in aliases where info.name.lowercased() == table.name.lowercased() {
-            return alias
-        }
-        return nil
-    }
-
-    /// The range covering `qualifier.<partial>` ending at the caret. `before` ends
-    /// at the dot; the partial is what was typed after it.
-    private static func qualifierRange(before: String, partialLength: Int) -> NSRange? {
-        let ns = before as NSString
-        guard ns.hasSuffix(".") else { return nil }
-        let qLen = (lastIdentifier(in: String(before.dropLast())) as NSString).length
-        let start = ns.length - 1 - qLen
-        guard qLen > 0, start >= 0 else { return nil }
-        return NSRange(location: start, length: qLen + 1 + partialLength)
+        return alias
     }
 
     /// Tables offered after `JOIN`. FK-linked candidates come first, pre-written as a
     /// full `table alias ON …` snippet; the rest insert `table alias`.
-    private func joinTablePool(_ context: (tables: [TableInfo], aliases: [String: TableInfo]),
-                               extra: [TableInfo] = [])
-        -> [(item: SQLCompletionItem, priority: Int)] {
+    private func joinTablePool(_ context: Context) -> [(item: SQLCompletionItem, priority: Int)] {
         var pool: [(item: SQLCompletionItem, priority: Int)] = []
-        let used = Set(context.aliases.keys)
-        var linked: Set<String> = []
-        for candidate in allTables {
-            for existing in context.tables {
-                let links = joinLinks(candidate, existing)
-                guard !links.isEmpty else { continue }
-                linked.insert(candidate.name.lowercased())
-                let alias = tableAlias(for: candidate, used: used)
-                // Aliasing the table invalidates any `table.` already written.
-                let rename = alias.lowercased() != candidate.name.lowercased()
-                    ? SQLCompletionItem.Rename(from: candidate.name, to: alias) : nil
-                let rhs = qualifier(for: existing, aliases: context.aliases)
-                let condition = links
-                    .map { "\(alias).\(quoteIfNeeded($0.0)) = \(rhs).\(quoteIfNeeded($0.1))" }
-                    .joined(separator: " AND ")
-                let insert = "\(quoteIfNeeded(candidate.name)) \(alias) ON \(condition)"
-                pool.append((SQLCompletionItem(insert: insert, label: candidate.name,
-                                               detail: "\(alias) ON \(condition)", kind: .join,
-                                               renameQualifier: rename), 0))
-                // When every linked column shares its name, `USING (…)` is tidier.
-                if links.allSatisfy({ $0.0.lowercased() == $0.1.lowercased() }) {
-                    let cols = links.map { quoteIfNeeded($0.0) }.joined(separator: ", ")
-                    pool.append((SQLCompletionItem(insert: "\(quoteIfNeeded(candidate.name)) \(alias) USING (\(cols))",
-                                                   label: candidate.name,
-                                                   detail: "\(alias) USING (\(cols))", kind: .join,
+        let used = Set(context.sources.map { ($0.alias ?? $0.table.name).lowercased() })
+        let inUse = Set(context.sources.map(\.table.id))
+        for candidate in allTables + context.ctes {
+            let alias = tableAlias(for: candidate, used: used)
+            let table = tableReference(candidate)
+            // Aliasing the table invalidates any `table.` already written — unless that
+            // means an earlier use of the same table.
+            let rename = alias == candidate.name.lowercased() || inUse.contains(candidate.id)
+                ? nil : SQLCompletionItem.Rename(from: candidate.name, to: alias)
+            var isLinked = false
+            for existing in context.sources {
+                for (column, other) in joinLinks(candidate, existing.table) {
+                    isLinked = true
+                    let condition = "\(alias).\(quoteIfNeeded(column)) = \(existing.qualifier).\(quoteIfNeeded(other))"
+                    pool.append((SQLCompletionItem(insert: "\(table) \(alias) ON \(condition)", label: candidate.name,
+                                                   detail: "\(alias) ON \(condition)", kind: .join,
                                                    renameQualifier: rename), 0))
+                    // When the columns share their name, `USING (…)` is tidier.
+                    if column.lowercased() == other.lowercased() {
+                        let using = "\(alias) USING (\(quoteIfNeeded(column)))"
+                        pool.append((SQLCompletionItem(insert: "\(table) \(using)", label: candidate.name,
+                                                       detail: using, kind: .join, renameQualifier: rename), 0))
+                    }
                 }
             }
-        }
-        for candidate in allTables + extra where !linked.contains(candidate.name.lowercased()) {
-            let alias = tableAlias(for: candidate, used: used)
-            let rename = alias.lowercased() != candidate.name.lowercased()
-                ? SQLCompletionItem.Rename(from: candidate.name, to: alias) : nil
-            pool.append((SQLCompletionItem(insert: "\(quoteIfNeeded(candidate.name)) \(alias)",
-                                           label: candidate.name,
+            guard !isLinked else { continue }
+            pool.append((SQLCompletionItem(insert: "\(table) \(alias)", label: candidate.name,
                                            detail: tableDetail(candidate), kind: .table,
                                            renameQualifier: rename), 1))
         }
         return pool
     }
 
-    /// After `ON`, the FK equalities between the just-joined table (the last one
-    /// referenced) and the earlier tables in the query.
-    private func joinConditionPool(_ context: (tables: [TableInfo], aliases: [String: TableInfo]))
+    /// After `ON`, the FK equalities between the just-joined table (the last one in
+    /// front of the caret) and the tables before it.
+    private func joinConditionPool(_ context: Context, caret: Int)
         -> [(item: SQLCompletionItem, priority: Int)] {
-        guard let joined = context.tables.last else { return [] }
-        let lhs = qualifier(for: joined, aliases: context.aliases)
-        var pool: [(item: SQLCompletionItem, priority: Int)] = []
-        for existing in context.tables.dropLast() {
-            let links = joinLinks(joined, existing)
-            guard !links.isEmpty else { continue }
-            let rhs = qualifier(for: existing, aliases: context.aliases)
-            let condition = links
-                .map { "\(lhs).\(quoteIfNeeded($0.0)) = \(rhs).\(quoteIfNeeded($0.1))" }
-                .joined(separator: " AND ")
-            pool.append((SQLCompletionItem(insert: condition, label: condition,
-                                           detail: "→ \(existing.name)", kind: .join), 0))
+        let sources = context.sources.filter { $0.end <= caret }
+        guard let joined = sources.last else { return [] }
+        return sources.dropLast().flatMap { existing in
+            joinLinks(joined.table, existing.table).map { column, other in
+                let condition = "\(joined.qualifier).\(quoteIfNeeded(column)) = "
+                    + "\(existing.qualifier).\(quoteIfNeeded(other))"
+                return (SQLCompletionItem(insert: condition, label: condition,
+                                          detail: "→ \(existing.table.name)", kind: .join), 0)
+            }
         }
-        return pool
     }
 
     // MARK: Item builders
 
-    private func keywordItem(_ keyword: String, query: String) -> SQLCompletionItem {
+    /// Keywords as candidates; the rest of one already begun (`ORDER ` → `BY`) first.
+    private func keywordItems(_ keywords: [String], at position: Position, priority: Int)
+        -> [(item: SQLCompletionItem, priority: Int)] {
+        keywords.compactMap { keyword in
+            let words = keyword.components(separatedBy: " ")
+            let written = stride(from: words.count - 1, to: 0, by: -1).first { count in
+                position.before.suffix(count).map(\.keyword) == Array(words.prefix(count))
+            } ?? 0
+            return keywordItem(keyword, without: written, at: position)
+                .map { ($0, written > 0 ? -1 : priority) }
+        }
+    }
+
+    /// `keyword` without the words already `written` in front of the caret; nil when
+    /// what is typed now doesn't go on with it.
+    private func keywordItem(_ keyword: String, without written: Int, at position: Position) -> SQLCompletionItem? {
         let isFunction = keyword.hasSuffix("(") || keyword.hasSuffix(")")
+        var text = keyword
         // Follow the case the user is typing: lowercase the keyword when they've typed
         // a lowercase prefix, otherwise keep the canonical uppercase.
-        var text = !query.isEmpty && query == query.lowercased() ? keyword.lowercased() : keyword
+        var sample = position.partial
+        // `status is n` → `IS NULL` has only `null` left to write.
+        if written > 0 {
+            text = keyword.components(separatedBy: " ").dropFirst(written).joined(separator: " ")
+            guard text.lowercased().hasPrefix(sample.lowercased()) else { return nil }
+            if sample.isEmpty { sample = position.last?.name ?? "" }
+        }
+        if !sample.isEmpty && sample == sample.lowercased() { text = text.lowercased() }
         var caret = 0
-        // An open-paren function auto-closes with the caret inside: count() → count(|)
-        if text.hasSuffix("(") { text += ")"; caret = 1 }
+        if position.isCall {
+            if text.hasSuffix("()") { text.removeLast(2) } else if text.hasSuffix("(") { text.removeLast() }
+        } else if text.hasSuffix("(") {
+            // An open-paren function auto-closes with the caret inside: count() → count(|)
+            text += ")"
+            caret = 1
+        }
         return SQLCompletionItem(insert: text, label: keyword, detail: nil,
                                  kind: isFunction ? .function : .keyword, caretOffset: caret)
     }
@@ -652,39 +704,51 @@ public struct SQLCompletionEngine {
 
     private static func compactCount(_ n: Int) -> String {
         switch n {
-        case 1_000_000...: return String(format: "%.1fM", Double(n) / 1_000_000)
+        case 999_500...: return String(format: "%.1fM", Double(n) / 1_000_000)
         case 1_000...: return String(format: "%.0fk", Double(n) / 1_000)
         default: return "\(n)"
         }
     }
 
-    /// Expands `SELECT *` into the referenced tables' column list, qualified when
-    /// more than one table is in play. nil until a table is referenced.
-    private func allColumnsItem(_ context: (tables: [TableInfo], aliases: [String: TableInfo]))
-        -> SQLCompletionItem? {
-        guard !context.tables.isEmpty else { return nil }
-        let multi = context.tables.count > 1
-        let columns = context.tables.flatMap { info -> [String] in
-            let prefix = multi ? qualifier(for: info, aliases: context.aliases) + "." : ""
-            return info.columns.map { prefix + quoteIfNeeded($0.name) }
+    /// Expands `SELECT *` into the column list of the tables that `SELECT` reads,
+    /// qualified when there are several. nil unless all their columns are known.
+    private func allColumnsItem(_ context: Context, select: Int) -> SQLCompletionItem? {
+        let sources = context.sources.filter { $0.select == select }
+        guard !sources.isEmpty, !context.incompleteSelects.contains(select) else { return nil }
+        let columns = sources.flatMap { source in
+            source.table.columns.map {
+                (sources.count > 1 ? source.qualifier + "." : "") + quoteIfNeeded($0.name)
+            }
         }
-        guard !columns.isEmpty else { return nil }
         return SQLCompletionItem(insert: columns.joined(separator: ", "),
                                  label: "∗ all columns", detail: "\(columns.count) columns", kind: .column)
     }
 
-    private func tableItem(_ info: TableInfo, detail: String?) -> SQLCompletionItem {
-        SQLCompletionItem(insert: quoteIfNeeded(info.name), label: info.name, detail: detail, kind: .table)
+    /// A table the way a query has to name it: outside the default schema a bare name
+    /// isn't found.
+    private func tableReference(_ info: TableInfo) -> String {
+        guard dialect.hasSchemaLayer, !info.schema.isEmpty, !Self.isDefaultSchema(info.schema) else {
+            return quoteIfNeeded(info.name)
+        }
+        return quoteIfNeeded(info.schema) + "." + quoteIfNeeded(info.name)
+    }
+
+    private func tableItem(_ info: TableInfo, detail: String?, qualified: Bool = true) -> SQLCompletionItem {
+        SQLCompletionItem(insert: qualified ? tableReference(info) : quoteIfNeeded(info.name),
+                          label: info.name, detail: detail, kind: .table)
     }
 
     /// A column row. `owningTable` (for other-table columns) leads the annotation;
     /// `qualifiedBy` inserts `alias.column` when the name is ambiguous. The
     /// annotation badges PK / FK→target / NOT NULL.
     private func columnItem(_ column: ColumnInfo, owningTable: String? = nil,
-                            qualifiedBy alias: String? = nil) -> SQLCompletionItem {
+                            qualifiedBy alias: String? = nil,
+                            showsQualifier: Bool = false) -> SQLCompletionItem {
         let insert = alias.map { "\($0).\(quoteIfNeeded(column.name))" } ?? quoteIfNeeded(column.name)
         return SQLCompletionItem(insert: insert, label: column.name,
-                                 detail: columnDetail(column, owningTable: owningTable), kind: .column)
+                                 detail: (showsQualifier ? alias.map { "\($0) · " } ?? "" : "")
+                                     + columnDetail(column, owningTable: owningTable),
+                                 kind: .column)
     }
 
     private func columnDetail(_ column: ColumnInfo, owningTable: String?) -> String {
@@ -728,13 +792,4 @@ public struct SQLCompletionEngine {
     }
 
     private func quoteIfNeeded(_ name: String) -> String { dialect.quoteIfNeeded(name) }
-
-    private static func lastToken(in string: String) -> String {
-        string.split(whereSeparator: { " \n\t,()".contains($0) }).last.map(String.init) ?? ""
-    }
-
-    private static func lastIdentifier(in string: String) -> String {
-        let identifier = string.reversed().prefix { $0.isLetter || $0.isNumber || $0 == "_" }
-        return String(identifier.reversed())
-    }
 }

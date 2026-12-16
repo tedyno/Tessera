@@ -151,7 +151,7 @@ public enum SQLStatements {
 
     /// The statement ⌘↩ runs. On a blank line or a comment after the last `;` that is
     /// the statement just finished — never the whole document.
-    private static func runIndex(at cursor: Int, in statements: [Statement]) -> Int? {
+    static func runIndex(at cursor: Int, in statements: [Statement]) -> Int? {
         let index = statements.indices.dropLast().first {
             cursor <= statements[$0 + 1].range.lowerBound
         } ?? statements.count - 1

@@ -398,6 +398,7 @@ struct PaneView: View {
             FilterField(
                 text: Binding(get: { tab.filterWhere }, set: { tab.filterWhere = $0 }),
                 table: tab.dataTable,
+                schema: tab.dataSchema,
                 completion: tab.session?.completionEngine,
                 columns: tab.result?.columns.map(\.name) ?? [],
                 placeholder: String(localized: "WHERE …"),
