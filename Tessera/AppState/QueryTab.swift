@@ -12,11 +12,11 @@ struct InspectedCell: Equatable {
     var value: String?
 }
 
-/// A new row queued for insertion. `values` holds only the columns the user set;
-/// unset (and auto-increment) columns are left to the database.
+/// A new row queued for insertion. `values` holds only the columns the user set, to NULL
+/// included; unset (and auto-increment) columns are left to the database.
 struct PendingInsert: Identifiable, Equatable {
     let id = UUID()
-    var values: [String: String] = [:]
+    var values: [String: Cell] = [:]
 }
 
 /// One revertible entry shown in the pending-changes panel (one per row).
@@ -484,7 +484,7 @@ final class QueryTab: Identifiable {
         if row >= fetchedCount {
             let index = row - fetchedCount
             guard index < pendingInserts.count else { return }
-            pendingInserts[index].values[columnName] = value   // nil → column omitted
+            pendingInserts[index].values[columnName] = Cell(value)
             return
         }
         guard row >= 0, row < fetchedCount,

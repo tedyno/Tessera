@@ -974,8 +974,8 @@ struct ResultsTableView: NSViewRepresentable {
             updateInspector()
         }
 
-        /// ⌥⌫ / context menu — sets every selected cell to SQL NULL (on an insert
-        /// row: clears the value, letting the database default apply).
+        /// ⌥⌫ / context menu — sets every selected cell to SQL NULL. On an insert row a
+        /// second time clears it, letting the database default apply.
         func setSelectedToNull() {
             guard tab.isEditable, visibleRowMap == nil, let result = tab.result, !selected.isEmpty else { return }
             tab.captureEditSnapshot()
@@ -984,7 +984,9 @@ struct ResultsTableView: NSViewRepresentable {
                 guard tab.editSource?.autoIncrementColumns.contains(columnName) != true else { continue }
                 if isInsertRow(cell.row) {
                     let index = cell.row - fetchedRowCount
-                    if index < tab.pendingInserts.count { tab.pendingInserts[index].values[columnName] = nil }
+                    guard index < tab.pendingInserts.count else { continue }
+                    let isNull = tab.pendingInserts[index].values[columnName]?.isNull == true
+                    tab.pendingInserts[index].values[columnName] = isNull ? nil : .null
                     continue
                 }
                 guard cell.row < result.rows.count else { continue }
@@ -1014,7 +1016,7 @@ struct ResultsTableView: NSViewRepresentable {
             let value: String?
             if isInsertRow(row) {
                 let index = row - fetchedRowCount
-                value = index < tab.pendingInserts.count ? tab.pendingInserts[index].values[column.name] : nil
+                value = index < tab.pendingInserts.count ? tab.pendingInserts[index].values[column.name]?.text : nil
             } else if let edited = tab.edits[row]?[column.name] {
                 value = edited
             } else if row < result.rows.count {
@@ -1361,9 +1363,9 @@ struct ResultsTableView: NSViewRepresentable {
             if isInsertRow(row) {
                 let insertIndex = row - fetchedRowCount
                 guard insertIndex < tab.pendingInserts.count else { return }
-                if tab.pendingInserts[insertIndex].values[columnName] != value {
+                if tab.pendingInserts[insertIndex].values[columnName]?.text != value {
                     takeDateSnapshotIfNeeded()
-                    tab.pendingInserts[insertIndex].values[columnName] = value
+                    tab.pendingInserts[insertIndex].values[columnName] = Cell(value)
                 }
                 reload(rows: IndexSet(integer: row))
                 return
@@ -1571,22 +1573,11 @@ struct ResultsTableView: NSViewRepresentable {
             tableView?.scrollRowToVisible(fetchedRowCount + tab.pendingInserts.count - 1)
         }
 
-        /// The column→value map for a new insert row copied from a fetched row,
-        /// dropping auto-increment columns and NULLs so the DB fills them.
-        private func insertValues(from row: Int) -> [String: String]? {
+        /// The values of a new insert row copied from a fetched one.
+        private func insertValues(from row: Int) -> [String: Cell]? {
             guard let result = tab.result, row >= 0, row < result.rows.count else { return nil }
-            let auto = Set(tab.editSource?.autoIncrementColumns ?? [])
-            var values: [String: String] = [:]
-            let cells = result.rows[row]
-            for (index, column) in result.columns.enumerated() where !auto.contains(column.name) {
-                // Prefer a pending edit over the fetched value; skip NULLs (let defaults apply).
-                if let edited = tab.edits[row]?[column.name] {
-                    values[column.name] = edited
-                } else if index < cells.count, let text = cells[index].text {
-                    values[column.name] = text
-                }
-            }
-            return values
+            return RowEditSQL.copiedValues(of: result.rows[row], edits: tab.edits[row],
+                                           columns: result.columns, source: tab.editSource)
         }
 
         /// Writes one value into one cell, mirroring how a manual edit is recorded:
@@ -1599,7 +1590,9 @@ struct ResultsTableView: NSViewRepresentable {
             if isInsertRow(cell.row) {
                 let index = cell.row - fetchedRowCount
                 guard index < tab.pendingInserts.count else { return }
-                tab.pendingInserts[index].values[columnName] = value
+                // Nothing pasted into a cell nobody filled in leaves it to its default.
+                if value.isEmpty, tab.pendingInserts[index].values[columnName] == nil { return }
+                tab.pendingInserts[index].values[columnName] = Cell(value)
                 return
             }
             guard cell.row < result.rows.count else { return }
@@ -1846,7 +1839,7 @@ struct ResultsTableView: NSViewRepresentable {
             }
             if isInsertRow(row) {
                 let index = row - fetchedRowCount
-                return index < tab.pendingInserts.count ? tab.pendingInserts[index].values[columnName] : nil
+                return index < tab.pendingInserts.count ? tab.pendingInserts[index].values[columnName]?.text : nil
             }
             if let edited = tab.edits[row]?[columnName] { return edited }
             guard row < result.rows.count else { return nil }
@@ -2215,7 +2208,7 @@ struct ResultsTableView: NSViewRepresentable {
                 let original = column < cells.count ? cells[column].text : nil
                 consider((tab.edits[row]?[name] ?? original) ?? "NULL")
             }
-            for insert in tab.pendingInserts { consider(insert.values[name] ?? "") }
+            for insert in tab.pendingInserts { consider(insert.values[name].map { $0.text ?? "NULL" } ?? "") }
             return min(max(maxWidth + 16, 40), 600)
         }
 
@@ -2265,11 +2258,10 @@ struct ResultsTableView: NSViewRepresentable {
                 if tab.editSource?.autoIncrementColumns.contains(columnName) == true {
                     field.stringValue = "(generated)"
                     field.textColor = .tertiaryLabelColor
-                } else if let value = insert?.values[columnName] {
-                    field.stringValue = value
-                    field.textColor = .labelColor
+                } else if insert?.values[columnName]?.isNull == true {
+                    showNull(in: field)
                 } else {
-                    field.stringValue = ""
+                    field.stringValue = insert?.values[columnName]?.text ?? ""
                     field.textColor = .labelColor
                 }
                 return field
@@ -2282,13 +2274,17 @@ struct ResultsTableView: NSViewRepresentable {
                 field.stringValue = value
                 field.textColor = .labelColor
             } else {
-                // SQL NULL rendered in grey italic so it's unmistakable from the
-                // literal string "NULL" or an empty string.
-                field.stringValue = "NULL"
-                field.textColor = .tertiaryLabelColor
-                field.font = Self.monoItalic
+                showNull(in: field)
             }
             return field
+        }
+
+        /// SQL NULL rendered in grey italic so it's unmistakable from the literal string
+        /// "NULL" or an empty string.
+        private func showNull(in field: NSTextField) {
+            field.stringValue = "NULL"
+            field.textColor = .tertiaryLabelColor
+            field.font = Self.monoItalic
         }
 
         private func makeField(identifier: NSUserInterfaceItemIdentifier) -> GridTextField {
@@ -2368,9 +2364,9 @@ struct ResultsTableView: NSViewRepresentable {
                 let insertIndex = row - fetchedRowCount
                 guard insertIndex < tab.pendingInserts.count,
                       tab.editSource?.autoIncrementColumns.contains(columnName) != true else { return }
-                if tab.pendingInserts[insertIndex].values[columnName] != newValue {
+                if let typed = RowEditSQL.typed(newValue, over: tab.pendingInserts[insertIndex].values[columnName]) {
                     tab.captureEditSnapshot()
-                    tab.pendingInserts[insertIndex].values[columnName] = newValue
+                    tab.pendingInserts[insertIndex].values[columnName] = typed
                 }
                 DispatchQueue.main.async { [weak self] in self?.reload(rows: IndexSet(integer: row)) }
                 return
@@ -2379,15 +2375,11 @@ struct ResultsTableView: NSViewRepresentable {
             guard row < result.rows.count else { return }
             let original = field.columnIndex < result.rows[row].count ? result.rows[row][field.columnIndex].text : nil
 
-            if newValue == (original ?? "NULL") || newValue == original {
-                if tab.edits[row]?[columnName] != nil {
-                    tab.captureEditSnapshot()
-                    tab.edits[row]?[columnName] = nil
-                    if tab.edits[row]?.isEmpty == true { tab.edits[row] = nil }
-                }
-            } else if tab.edits[row]?[columnName] != .some(.some(newValue)) {
+            let current = tab.edits[row]?[columnName] ?? original
+            if let typed = RowEditSQL.typed(newValue, over: Cell(current)) {
                 tab.captureEditSnapshot()
-                tab.edits[row, default: [:]][columnName] = newValue
+                tab.edits[row] = RowEditSQL.applyingEdit(to: tab.edits[row], column: columnName,
+                                                         newValue: typed.text, original: original)
             }
             let editedRow = row
             DispatchQueue.main.async { [weak self] in

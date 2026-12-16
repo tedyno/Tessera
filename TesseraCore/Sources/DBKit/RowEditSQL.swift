@@ -147,6 +147,26 @@ public enum RowEditSQL {
         return edits.isEmpty ? nil : edits
     }
 
+    /// What ending an edit of a cell records, or nil when the text is only what the cell
+    /// showed all along. `current` is nil for a cell of a new row that was never filled in,
+    /// which looks empty; a NULL looks like the word.
+    public static func typed(_ text: String, over current: Cell?) -> Cell? {
+        let shown = current.map { $0.text ?? "NULL" } ?? ""
+        return text == shown ? nil : Cell(text)
+    }
+
+    /// The values a new row takes over from an existing one, pending edits included.
+    /// Columns the database fills in stay out.
+    public static func copiedValues(of row: [Cell], edits: [String: String?]?, columns: [ColumnDescriptor],
+                                    source: EditSource?) -> [String: Cell] {
+        let supplied = Set(source?.autoIncrementColumns ?? [])
+        var values: [String: Cell] = [:]
+        for (column, cell) in zip(columns, row) where !supplied.contains(column.name) {
+            values[column.name] = edits?[column.name].map { Cell($0) } ?? cell
+        }
+        return values
+    }
+
     // MARK: Statement generation
 
     /// Qualified, quoted `schema.table` for the source.
@@ -160,7 +180,7 @@ public enum RowEditSQL {
     /// primary key the WHERE matches all selected columns.
     public static func statements(source: EditSource, result: QueryResult,
                                   edits: [Int: [String: String?]], deletes: Set<Int>,
-                                  inserts: [[String: String]], dialect: any SQLDialect) -> [String] {
+                                  inserts: [[String: Cell]], dialect: any SQLDialect) -> [String] {
         steps(source: source, result: result, edits: edits, deletes: deletes, inserts: inserts,
               dialect: dialect).map(\.sql)
     }
@@ -169,7 +189,7 @@ public enum RowEditSQL {
     /// can only be matched by its values, which a twin outside the page shares.
     public static func steps(source: EditSource, result: QueryResult,
                              edits: [Int: [String: String?]], deletes: Set<Int>,
-                             inserts: [[String: String]], dialect: any SQLDialect) -> [TransactionStep] {
+                             inserts: [[String: Cell]], dialect: any SQLDialect) -> [TransactionStep] {
         let table = qualifiedTable(source, dialect: dialect)
         let keyColumns = source.primaryKeys.isEmpty ? result.columns.map(\.name) : source.primaryKeys
         var steps: [TransactionStep] = []
@@ -224,14 +244,15 @@ public enum RowEditSQL {
     }
 
     /// A single `INSERT INTO …` (or the dialect's empty-row form). Auto-increment
-    /// columns and columns the user never set are omitted so their defaults apply.
-    public static func insertStatement(table: String, values: [String: String], source: EditSource,
+    /// columns and columns the user never set are omitted so their defaults apply; one set
+    /// to NULL is written out, or a default would take its place.
+    public static func insertStatement(table: String, values: [String: Cell], source: EditSource,
                                        result: QueryResult, dialect: any SQLDialect) -> String {
         let autoInc = Set(source.autoIncrementColumns)
         let cols = result.columns.map(\.name).filter { !autoInc.contains($0) && values[$0] != nil }
         guard !cols.isEmpty else { return dialect.emptyInsert(table: table) }
         let colList = cols.map { dialect.quote($0) }.joined(separator: ", ")
-        let valList = cols.map { literal(values[$0]!, columnName: $0, result: result, dialect: dialect) }.joined(separator: ", ")
+        let valList = cols.map { literal(values[$0]!.text, columnName: $0, result: result, dialect: dialect) }.joined(separator: ", ")
         return "INSERT INTO \(table) (\(colList)) VALUES (\(valList));"
     }
 

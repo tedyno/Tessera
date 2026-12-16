@@ -62,7 +62,7 @@ final class RowEditSQLTests: XCTestCase {
     func testDeleteInsertAndUpdateOrderAndCollapse() {
         let stmts = RowEditSQL.statements(
             source: users, result: usersResult(),
-            edits: [0: ["active": "false"]], deletes: [1], inserts: [["name": "Carol"]], dialect: pg)
+            edits: [0: ["active": "false"]], deletes: [1], inserts: [["name": Cell("Carol")]], dialect: pg)
         XCTAssertEqual(stmts, [
             #"DELETE FROM "public"."users" WHERE "id" IN (2);"#,
             #"UPDATE "public"."users" SET "active" = 'false' WHERE "id" IN (1);"#,
@@ -193,7 +193,7 @@ final class RowEditSQLTests: XCTestCase {
     func testStepsCarryTheExpectedRowCount() {
         let steps = RowEditSQL.steps(source: users, result: usersResult(),
                                      edits: [0: ["active": "false"], 1: ["active": "false"]], deletes: [],
-                                     inserts: [["name": "Carol"]], dialect: pg)
+                                     inserts: [["name": Cell("Carol")]], dialect: pg)
         XCTAssertEqual(steps.map(\.expectedRows), [2, 1])
     }
 
@@ -302,5 +302,35 @@ final class RowEditSQLTests: XCTestCase {
         XCTAssertEqual(page([]), #"SELECT * FROM "s"."t" ORDER BY "id", "part" LIMIT 2 OFFSET 4"#)
         XCTAssertEqual(page([.init(column: "name", ascending: false), .init(column: "id", ascending: false)]),
                        #"SELECT * FROM "s"."t" ORDER BY "name" DESC, "id" DESC, "part" LIMIT 2 OFFSET 4"#)
+    }
+
+    // MARK: New rows
+
+    /// A NULL that was asked for must not turn into the column's default.
+    func testInsertWritesNullsThatWereSet() {
+        let columns = [ColumnDescriptor(name: "id", typeName: "int4"), ColumnDescriptor(name: "name", typeName: "text"),
+                       ColumnDescriptor(name: "state", typeName: "text")]
+        let source = EditSource(schema: "public", table: "t", primaryKeys: ["id"], autoIncrementColumns: ["id"])
+        let result = QueryResult(columns: columns, rows: [["1", "a", nil].map { Cell($0) }])
+        let copied = RowEditSQL.copiedValues(of: result.rows[0], edits: ["name": "b"], columns: columns, source: source)
+        XCTAssertEqual(copied, ["name": Cell("b"), "state": .null])
+        XCTAssertEqual(RowEditSQL.copiedValues(of: result.rows[0], edits: ["name": nil], columns: columns, source: source),
+                       ["name": .null, "state": .null])
+        XCTAssertEqual(
+            RowEditSQL.statements(source: source, result: result, edits: [:], deletes: [],
+                                  inserts: [copied, ["name": Cell("")]], dialect: PostgresDialect()),
+            [#"INSERT INTO "public"."t" ("name", "state") VALUES ('b', NULL);"#,
+             #"INSERT INTO "public"."t" ("name") VALUES ('');"#])
+    }
+
+    /// Passing through a cell without typing used to store the word NULL, or an empty text
+    /// in place of a default.
+    func testLeavingACellAsItWasRecordsNothing() {
+        XCTAssertNil(RowEditSQL.typed("NULL", over: .null))
+        XCTAssertNil(RowEditSQL.typed("", over: nil))
+        XCTAssertNil(RowEditSQL.typed("a", over: Cell("a")))
+        XCTAssertEqual(RowEditSQL.typed("", over: Cell("a")), Cell(""))
+        XCTAssertEqual(RowEditSQL.typed("", over: .null), Cell(""))
+        XCTAssertEqual(RowEditSQL.typed("NULL", over: Cell("a")), Cell("NULL"))
     }
 }
