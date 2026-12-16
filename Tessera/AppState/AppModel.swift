@@ -181,13 +181,14 @@ final class AppModel {
     /// Export driven by MCP: destination is ours, never the caller's.
     func runMCPExport(profile: ConnectionProfile, schemas: [String], tables: [String],
                       structure: Bool, data: Bool, gzip: Bool) async throws -> MCPExportResult {
+        guard structure || data else { throw MCPToolError("Nothing to export: both structure and data are off.") }
         try await openTunnelIfNeeded(for: profile)
         let target = ExportTarget(profileID: profile.id, schemas: schemas, tables: tables)
         guard let context = try await exportContext(for: target) else {
             throw MCPToolError("Could not resolve connection details.")
         }
         let serverMajor = context.serverVersion.flatMap(DumpTool.majorVersion)
-        guard let binary = await dumpService.locateBest(kind: context.kind, serverMajor: serverMajor,
+        guard let binary = await dumpRunner.locateBest(kind: context.kind, serverMajor: serverMajor,
                                                         override: UserDefaults.standard.string(
                                                             forKey: "tessera.dumpPath.\(context.kind.rawValue)")) else {
             throw MCPToolError("\(DumpTool.binaryName(for: context.kind)) is not installed.")
@@ -195,15 +196,24 @@ final class AppModel {
         let base = tables.first ?? schemas.first ?? context.database
         let url = ExportSettings.directory.appendingPathComponent(
             ExportSettings.fileName(base: base, extension: gzip ? "sql.gz" : "sql"))
-        let options = DumpOptions(schemas: schemas, tables: tables,
-                                  includeStructure: structure, includeData: data, gzip: gzip)
-        let result = await dumpService.dump(kind: context.kind, binaryPath: binary,
-                                            host: context.host, port: context.port, user: context.user,
-                                            database: context.database, password: context.password,
-                                            options: options, outputURL: url)
-        guard result.success else { throw MCPToolError(result.message) }
+        func run(routines: Bool) async -> DumpRunner.Outcome {
+            let options = DumpOptions(schemas: schemas, tables: tables, includeStructure: structure,
+                                      includeData: data, gzip: gzip, includeRoutines: routines)
+            return await dumpRunner.dump(engine: context.kind, binaryPath: binary,
+                                         connection: context.connection(), options: options, to: url)
+        }
+        // Routines take privileges a read-only account rarely has; the tables are still
+        // worth having, as long as the caller learns what is missing.
+        let triesRoutines = context.kind != .postgres && structure && tables.isEmpty
+        var outcome = await run(routines: triesRoutines)
+        var note: String?
+        if triesRoutines, case .failed(let failure) = outcome {
+            outcome = await run(routines: false)
+            note = "Stored routines and events are not included: \(failure.message)"
+        }
+        if case .failed(let failure) = outcome { throw MCPToolError(failure.message) }
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
-        return MCPExportResult(path: url.path, bytes: size)
+        return MCPExportResult(path: url.path, bytes: size, note: note)
     }
 
     /// Import driven by MCP, after approval.
@@ -213,20 +223,19 @@ final class AppModel {
             throw MCPToolError("Could not resolve connection details.")
         }
         let url = URL(fileURLWithPath: filePath)
-        let input = RestoreInput.detect(fileName: url.lastPathComponent)
+        let input = RestoreInput.detect(file: url)
         let binaryName = RestoreTool.binaryName(for: context.kind, input: input)
-        guard let binary = await dumpService.locateBest(
+        guard let binary = await dumpRunner.locateBest(
             named: binaryName, engine: context.kind,
             serverMajor: context.serverVersion.flatMap(DumpTool.majorVersion),
             override: UserDefaults.standard.string(
                 forKey: "tessera.restorePath.\(context.kind.rawValue).\(binaryName)")) else {
             throw MCPToolError("\(binaryName) is not installed.")
         }
-        let result = await dumpService.restore(engine: context.kind, binaryPath: binary,
-                                               host: context.host, port: context.port, user: context.user,
-                                               database: context.database, password: context.password,
-                                               input: input, fileURL: url, options: RestoreOptions())
-        guard result.success else { throw MCPToolError(result.message) }
+        let outcome = await dumpRunner.restore(engine: context.kind, binaryPath: binary,
+                                               connection: context.connection(), input: input,
+                                               from: url, options: RestoreOptions())
+        if case .failed(let failure) = outcome { throw MCPToolError(failure.message) }
         if let session = console.session(for: profile.id) { await session.refreshSchema() }
         return MCPImportResult(file: filePath, message: "Imported \(url.lastPathComponent)")
     }
@@ -1341,7 +1350,7 @@ final class AppModel {
 
     // MARK: Export (pg_dump / mysqldump)
 
-    let dumpService = DumpService()
+    let dumpRunner = DumpRunner()
     var exportSheet: DumpSheet?
     var importSheet: DumpSheet?
     /// Export/import of the connections themselves (`.tessera` files).
@@ -1376,6 +1385,12 @@ final class AppModel {
         guard url.isFileURL, url.pathExtension.lowercased() == ConnectionBundleFile.fileExtension
         else { return }
         connectionTransfer = .importFile(url)
+    }
+
+    /// The schema changed behind the session's back, by a tool rather than a statement.
+    func refreshSchemaIfOpen(profileID: UUID) {
+        guard let session = console.session(for: profileID), session.isReady else { return }
+        Task { await session.refreshSchema() }
     }
 
     func importConnection(profileID: UUID) {
@@ -1435,6 +1450,10 @@ final class AppModel {
             connectionName: profile.name,
             host: endpoint.host,
             port: endpoint.port,
+            serverName: profile.host,
+            tls: profile.tlsMode,
+            isReadOnly: profile.isReadOnly,
+            profileID: profile.id,
             user: profile.username,
             database: session?.database ?? profile.database,
             password: password,

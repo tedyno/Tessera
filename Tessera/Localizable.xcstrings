@@ -7800,6 +7800,61 @@
           }
         }
       }
+    },
+    "Cannot read %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nelze číst %@"
+          }
+        }
+      }
+    },
+    "Cannot write to %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nelze zapsat do %@"
+          }
+        }
+      }
+    },
+    "The file is damaged or incomplete. Nothing was imported.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Soubor je poškozený nebo neúplný. Nic se neimportovalo."
+          }
+        }
+      }
+    },
+    "Exit code %d": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Návratový kód %d"
+          }
+        }
+      }
+    },
+    "Include stored routines and events": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zahrnout uložené procedury a události"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

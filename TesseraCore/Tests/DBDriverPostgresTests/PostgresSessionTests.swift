@@ -349,6 +349,50 @@ final class PostgresSessionTests: XCTestCase {
         XCTAssertTrue(missing.rows.isEmpty)
     }
 
+    // MARK: Dump and restore
+
+    func testDumpRoundTripKeepsAwkwardTables() async throws {
+        let runner = DumpRunner()
+        guard let dump = await runner.locateBest(kind: .postgres, serverMajor: 18, override: nil),
+              let psql = await runner.locateBest(named: "psql", engine: .postgres, serverMajor: 18, override: nil),
+              let restore = await runner.locateBest(named: "pg_restore", engine: .postgres, serverMajor: 18, override: nil) else {
+            throw XCTSkip("The Postgres client tools are not installed")
+        }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("pg-dump-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let connection = DumpConnection(host: profile.host, port: profile.port, user: profile.username,
+                                        database: profile.database, password: secrets.databasePassword, tls: .disable)
+        _ = try await driver.execute(#"CREATE TABLE session_test."Orders.v1" (id int PRIMARY KEY, path text)"#)
+        _ = try await driver.execute(#"INSERT INTO session_test."Orders.v1" VALUES (1, E'C:\\new\r\n''x''')"#)
+        func path() async throws -> [String?] {
+            try await driver.execute(#"SELECT path FROM session_test."Orders.v1" ORDER BY id"#).rows.map { $0[0].text }
+        }
+        let expected = try await path()
+
+        for (name, options, tool) in [("a.sql", DumpOptions(), psql), ("a.sql.gz", DumpOptions(gzip: true), psql),
+                                      ("a.dump", DumpOptions(format: .custom), restore)] {
+            var options = options
+            options.schemas = ["session_test"]
+            options.tables = ["session_test.Orders.v1"]
+            let file = folder.appendingPathComponent(name)
+            let dumped = await runner.dump(engine: .postgres, binaryPath: dump, connection: connection, options: options, to: file)
+            XCTAssertEqual(dumped, .succeeded, name)
+
+            // Into a table that is there: an error, and nothing changed.
+            let refused = await runner.restore(engine: .postgres, binaryPath: tool, connection: connection,
+                                               input: .detect(file: file), from: file,
+                                               options: RestoreOptions(stopOnError: false))
+            guard case .failed(.tool) = refused else { return XCTFail("\(name): \(refused)") }
+            _ = try await driver.execute(#"DROP TABLE session_test."Orders.v1""#)
+            let restored = await runner.restore(engine: .postgres, binaryPath: tool, connection: connection,
+                                                input: .detect(file: file), from: file, options: RestoreOptions())
+            XCTAssertEqual(restored, .succeeded, name)
+            let after = try await path()
+            XCTAssertEqual(after, expected, name)
+        }
+    }
+
     /// `information_schema` hides keys from a role that may only read.
     func testReadingRoleSeesKeys() async throws {
         _ = try? await driver.execute("DROP OWNED BY session_reader")

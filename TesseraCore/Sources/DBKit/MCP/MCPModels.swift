@@ -206,12 +206,15 @@ public struct MCPExportResult: Codable, Equatable, Sendable {
     /// True when the row cap cut the export short — otherwise a partial file would
     /// look complete to the caller.
     public let truncated: Bool?
+    /// What the file leaves out, when that isn't what was asked for.
+    public let note: String?
 
-    public init(path: String, bytes: Int, rows: Int? = nil, truncated: Bool? = nil) {
+    public init(path: String, bytes: Int, rows: Int? = nil, truncated: Bool? = nil, note: String? = nil) {
         self.path = path
         self.bytes = bytes
         self.rows = rows
         self.truncated = truncated
+        self.note = note
     }
 }
 

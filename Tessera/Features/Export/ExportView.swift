@@ -23,6 +23,11 @@ struct ExportContext {
     let connectionName: String
     let host: String
     let port: Int
+    /// The server's own name, where `host` is the local end of a tunnel.
+    let serverName: String
+    let tls: TLSMode
+    let isReadOnly: Bool
+    let profileID: UUID
     let user: String
     let database: String
     let password: String?
@@ -32,12 +37,31 @@ struct ExportContext {
     var tables: [String]
     /// The live schema tree, so the sheet can offer schema/table checklists.
     var tree: DatabaseTree? = nil
+
+    func connection(database: String? = nil) -> DumpConnection {
+        DumpConnection(host: host, port: port, serverName: serverName, user: user,
+                       database: database ?? self.database, password: password, tls: tls)
+    }
+}
+
+extension DumpRunner.Failure {
+    /// What the user reads; the tool's own words where it had any.
+    var message: String {
+        switch self {
+        case .cannotRead(let path): String(localized: "Cannot read \(path)")
+        case .cannotWrite(let path): String(localized: "Cannot write to \(path)")
+        case .damagedFile: String(localized: "The file is damaged or incomplete. Nothing was imported.")
+        case .cannotStart(let reason): reason
+        case .tool(let message): message
+        case .exitCode(let code): String(localized: "Exit code \(code)")
+        }
+    }
 }
 
 /// Sheet that configures and runs pg_dump / mysqldump.
 struct ExportView: View {
     let context: ExportContext
-    let service: DumpService
+    let runner: DumpRunner
     /// Where the running dump reports itself, and where it can be stopped.
     let jobs: BackgroundJobsModel
     var onClose: () -> Void
@@ -51,6 +75,7 @@ struct ExportView: View {
     @State private var dropIfExists = false
     @State private var createDatabase = false
     @State private var useInsertStatements = false
+    @State private var includeRoutines = true
     @State private var format: DumpOptions.Format = .plain
     @State private var gzip = false
 
@@ -119,6 +144,10 @@ struct ExportView: View {
                         }
                         Toggle("Add CREATE DATABASE", isOn: $createDatabase)
                         Toggle("Use INSERT statements (portable)", isOn: $useInsertStatements)
+                        if !isPostgres {
+                            Toggle("Include stored routines and events", isOn: $includeRoutines)
+                                .disabled(!includeStructure || !splitList(tablesText).isEmpty)
+                        }
                     }
                 }
                 GridRow {
@@ -326,7 +355,7 @@ struct ExportView: View {
         let override = UserDefaults.standard.string(forKey: defaultsKey)
         let serverMajor = context.serverVersion.flatMap(DumpTool.majorVersion)
         Task { @MainActor in
-            binaryPath = await service.locateBest(
+            binaryPath = await runner.locateBest(
                 kind: context.kind, serverMajor: serverMajor, override: override) ?? ""
             refreshVersion()
         }
@@ -335,7 +364,7 @@ struct ExportView: View {
     private func refreshVersion() {
         guard !binaryPath.isEmpty else { detectedVersion = nil; return }
         let path = binaryPath
-        Task { detectedVersion = await service.version(binaryPath: path) }
+        Task { detectedVersion = await runner.version(binaryPath: path) }
     }
 
     private func persistOverride() {
@@ -415,35 +444,36 @@ struct ExportView: View {
             createDatabase: createDatabase,
             useInsertStatements: useInsertStatements,
             format: isPostgres ? format : .plain,
-            gzip: gzip)
-        let targetDatabase = database
+            gzip: gzip,
+            includeRoutines: includeRoutines)
+        let connection = context.connection(database: database)
         writtenBytes = 0
         // The dump keeps running if the sheet is closed, so it belongs in the
         // background-task list — that's also where it can be stopped from.
-        let cancellation = DumpService.Cancellation()
+        let cancellation = DumpRunner.Cancellation()
         let job = jobs.start(title: String(localized: "Dumping \(outputURL.lastPathComponent)"),
                              fileURL: outputURL,
                              onCancel: { cancellation.cancel() })
         Task {
-            let watcher = Task { await watchOutputSize(outputURL, job: job) }
-            let result = await service.dump(
-                kind: context.kind, binaryPath: binaryPath,
-                host: context.host, port: context.port, user: context.user,
-                database: targetDatabase, password: context.password,
-                options: options, outputURL: outputURL, cancellation: cancellation)
+            let watcher = Task { await watchOutputSize(DumpRunner.partialURL(for: outputURL), job: job) }
+            let outcome = await runner.dump(engine: context.kind, binaryPath: binaryPath, connection: connection,
+                                            options: options, to: outputURL, cancellation: cancellation)
             watcher.cancel()
             running = false
-            resultSuccess = result.cancelled ? nil : result.success
-            resultMessage = result.success ? String(localized: "Saved to \(outputURL.path)") : result.message
-            savedURL = result.success ? outputURL : nil
-            if result.cancelled {
-                jobs.finish(job, state: .cancelled)
-            } else if result.success {
+            switch outcome {
+            case .succeeded:
+                resultSuccess = true
+                resultMessage = String(localized: "Saved to \(outputURL.path)")
+                savedURL = outputURL
                 jobs.finish(job, state: .succeeded)
-            } else {
-                jobs.finish(job, state: .failed(result.message))
+            case .cancelled:
+                jobs.finish(job, state: .cancelled)
+            case .failed(let failure):
+                resultSuccess = false
+                resultMessage = failure.message
+                jobs.finish(job, state: .failed(failure.message))
             }
-            if result.success, ExportSettings.revealAfterExport {
+            if outcome == .succeeded, ExportSettings.revealAfterExport {
                 NSWorkspace.shared.activateFileViewerSelecting([outputURL])
             }
         }

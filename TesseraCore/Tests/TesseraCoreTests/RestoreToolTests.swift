@@ -17,44 +17,53 @@ final class RestoreToolTests: XCTestCase {
         XCTAssertEqual(RestoreTool.binaryName(for: .mysql, input: .plainSQL), "mysql")
     }
 
+    func testContentOutranksTheName() {
+        XCTAssertEqual(RestoreInput.detect(fileName: "shop.dump", header: Data("-- Postgr".utf8)), .plainSQL)
+        XCTAssertEqual(RestoreInput.detect(fileName: "shop.sql", header: Data("PGDMP\u{1}".utf8)), .pgCustom)
+        XCTAssertEqual(RestoreInput.detect(fileName: "shop.sql", header: Data([0x1F, 0x8B, 8])), .gzippedSQL)
+        XCTAssertEqual(RestoreInput.detect(fileName: "shop.dump", header: Data()), .pgCustom)
+    }
+
+    private func arguments(_ client: DumpClient, _ input: RestoreInput, _ file: String,
+                           _ options: RestoreOptions = RestoreOptions()) -> [String] {
+        RestoreTool.arguments(client: client,
+                              connection: DumpConnection(host: "h", port: 1, user: "u", database: "shop"),
+                              input: input, filePath: file, options: options)
+    }
+
     func testPsqlPlainFileUsesDashF() {
-        let args = RestoreTool.arguments(engine: .postgres, host: "h", port: 5432, user: "u",
-                                         database: "db", input: .plainSQL, filePath: "/tmp/a.sql",
-                                         options: RestoreOptions())
-        XCTAssertTrue(args.contains("-f"))
-        XCTAssertTrue(args.contains("/tmp/a.sql"))
-        XCTAssertTrue(args.contains("--single-transaction"))
-        XCTAssertTrue(args.contains("ON_ERROR_STOP=1"))
+        let args = arguments(.postgres, .plainSQL, "/tmp/a.sql")
+        XCTAssertEqual(args.suffix(2), ["-f", "/tmp/a.sql"])
+        for expected in ["--single-transaction", "ON_ERROR_STOP=1", "--no-psqlrc"] {
+            XCTAssertTrue(args.contains(expected), expected)
+        }
+    }
+
+    /// psql would otherwise roll everything back and exit with success.
+    func testSingleTransactionAlwaysStopsOnError() {
+        XCTAssertTrue(arguments(.postgres, .plainSQL, "/a", RestoreOptions(stopOnError: false, singleTransaction: true))
+            .contains("ON_ERROR_STOP=1"))
+        XCTAssertFalse(arguments(.postgres, .plainSQL, "/a", RestoreOptions(stopOnError: false, singleTransaction: false))
+            .contains("ON_ERROR_STOP=1"))
     }
 
     func testPsqlGzippedReadsStdin() {
-        let args = RestoreTool.arguments(engine: .postgres, host: "h", port: 5432, user: "u",
-                                         database: "db", input: .gzippedSQL, filePath: "/tmp/a.sql.gz",
-                                         options: RestoreOptions())
+        let args = arguments(.postgres, .gzippedSQL, "/tmp/a.sql.gz")
         XCTAssertFalse(args.contains("-f"))               // piped in instead
         XCTAssertFalse(args.contains("/tmp/a.sql.gz"))
         XCTAssertTrue(RestoreInput.gzippedSQL.readsStandardInput)
     }
 
     func testPgRestoreOptions() {
-        let args = RestoreTool.arguments(engine: .postgres, host: "h", port: 5432, user: "u",
-                                         database: "db", input: .pgCustom, filePath: "/tmp/a.dump",
-                                         options: RestoreOptions(dropBeforeCreate: true))
-        XCTAssertTrue(args.contains("--clean"))
-        XCTAssertTrue(args.contains("--if-exists"))
+        let args = arguments(.postgres, .pgCustom, "/tmp/a.dump", RestoreOptions(dropBeforeCreate: true))
+        for expected in ["--clean", "--if-exists", "--exit-on-error"] { XCTAssertTrue(args.contains(expected), expected) }
         XCTAssertEqual(args.last, "/tmp/a.dump")
     }
 
     func testMySQLTakesDatabaseAndReadsStdin() {
-        let args = RestoreTool.arguments(engine: .mysql, host: "h", port: 3306, user: "u",
-                                         database: "shop", input: .plainSQL, filePath: "/tmp/a.sql",
-                                         options: RestoreOptions())
+        let args = arguments(.mysql, .plainSQL, "/tmp/a.sql")
         XCTAssertEqual(args.last, "shop")
+        XCTAssertTrue(args.contains("--protocol=TCP"))
         XCTAssertFalse(args.contains("/tmp/a.sql"))       // fed on stdin
-    }
-
-    func testPasswordInEnvironmentOnly() {
-        XCTAssertEqual(RestoreTool.environment(engine: .postgres, password: "s"), ["PGPASSWORD": "s"])
-        XCTAssertEqual(RestoreTool.environment(engine: .mysql, password: "s"), ["MYSQL_PWD": "s"])
     }
 }

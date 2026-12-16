@@ -71,8 +71,11 @@ private struct ContentModals: ViewModifier {
         .sheet(item: $app.importSheet) { sheet in
             Group {
                 if let context = sheet.context {
-                    ImportView(context: context, service: app.dumpService,
-                               jobs: app.backgroundJobs) { app.importSheet = nil }
+                    ImportView(context: context, runner: app.dumpRunner,
+                               jobs: app.backgroundJobs,
+                               onImported: { app.refreshSchemaIfOpen(profileID: context.profileID) }) {
+                        app.importSheet = nil
+                    }
                 } else {
                     VStack(spacing: 12) {
                         Text("Cannot import into this connection.")
@@ -85,7 +88,7 @@ private struct ContentModals: ViewModifier {
         .sheet(item: $app.exportSheet) { sheet in
             Group {
                 if let context = sheet.context {
-                    ExportView(context: context, service: app.dumpService,
+                    ExportView(context: context, runner: app.dumpRunner,
                                jobs: app.backgroundJobs) { app.exportSheet = nil }
                 } else {
                     VStack(spacing: 12) {

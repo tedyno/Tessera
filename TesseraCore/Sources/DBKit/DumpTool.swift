@@ -21,12 +21,16 @@ public struct DumpOptions: Sendable, Equatable {
     public var format: Format
     /// Pipe the output through gzip (`.gz`). Not used with the custom format.
     public var gzip: Bool
+    /// MySQL: include stored routines and events, which its tool leaves out unless told.
+    /// Reading them takes privileges an account that only sees tables doesn't have.
+    public var includeRoutines: Bool
 
     public init(schemas: [String] = [], tables: [String] = [],
                 includeStructure: Bool = true, includeData: Bool = true,
                 dropBeforeCreate: Bool = false, dropIfExists: Bool = false,
                 createDatabase: Bool = false, useInsertStatements: Bool = false,
-                format: Format = .plain, gzip: Bool = false) {
+                format: Format = .plain, gzip: Bool = false,
+                includeRoutines: Bool = false) {
         self.schemas = schemas
         self.tables = tables
         self.includeStructure = includeStructure
@@ -37,6 +41,44 @@ public struct DumpOptions: Sendable, Equatable {
         self.useInsertStatements = useInsertStatements
         self.format = format
         self.gzip = gzip
+        self.includeRoutines = includeRoutines
+    }
+}
+
+/// Where a dump or restore tool connects, and how the connection is protected.
+public struct DumpConnection: Sendable, Equatable {
+    /// The address to dial: the profile's, or the local end of its SSH tunnel.
+    public var host: String
+    public var port: Int
+    /// The name the server's certificate is issued for, when `host` is a tunnel's end.
+    public var serverName: String
+    public var user: String
+    public var database: String
+    public var password: String?
+    public var tls: TLSMode
+
+    public init(host: String, port: Int, serverName: String? = nil, user: String, database: String,
+                password: String? = nil, tls: TLSMode = .prefer) {
+        self.host = host
+        self.port = port
+        self.serverName = serverName ?? host
+        self.user = user
+        self.database = database
+        self.password = password
+        self.tls = tls
+    }
+}
+
+/// Whose client a binary is. MySQL's and MariaDB's dump each other's servers, but they
+/// spell their TLS options differently — and either may be installed as `mysqldump`.
+public enum DumpClient: Sendable, Equatable {
+    case postgres, mysql, mariadb
+
+    /// `version` is what the binary prints for `--version`.
+    public init(engine: DatabaseKind, version: String?) {
+        if engine == .postgres { self = .postgres }
+        else if let version { self = version.lowercased().contains("mariadb") ? .mariadb : .mysql }
+        else { self = engine == .mariadb ? .mariadb : .mysql }
     }
 }
 
@@ -53,13 +95,6 @@ public enum DumpTool {
         case .sqlite: "sqlite3"   // unreachable via the UI; kept total for safety
         case .redis: "redis-cli"   // unreachable: dumps are SQL-only
         }
-    }
-
-    /// Alternative binary names worth trying when the preferred one is missing —
-    /// MariaDB installs `mariadb-dump`, but `mysqldump` speaks the same protocol
-    /// and arguments, and many systems only have one of the two.
-    public static func fallbackBinaryNames(for kind: DatabaseKind) -> [String] {
-        kind == .mariadb ? ["mysqldump"] : []
     }
 
     /// The major version from a server or `--version` string (e.g. "16.2" → 16,
@@ -132,72 +167,148 @@ public enum DumpTool {
 
     /// Arguments (excluding the binary path); dump content goes to the tool's stdout,
     /// which the caller redirects to the output file.
-    public static func arguments(kind: DatabaseKind, host: String, port: Int, user: String,
-                                 database: String, options: DumpOptions) -> [String] {
-        switch kind {
-        case .postgres:
-            postgresArguments(host: host, port: port, user: user, database: database, options: options)
-        case .mysql, .mariadb:
-            mysqlArguments(host: host, port: port, user: user, database: database, options: options)
-        case .sqlite, .redis:
-            []   // unreachable: export is disabled for these engines
+    public static func arguments(client: DumpClient, connection: DumpConnection, options: DumpOptions) -> [String] {
+        switch client {
+        case .postgres: postgresArguments(connection, options: options)
+        case .mysql, .mariadb: mysqlArguments(client, connection, options: options)
         }
     }
 
-    /// Environment carrying the password (never passed on argv, which is world-readable).
-    public static func environment(kind: DatabaseKind, password: String?) -> [String: String] {
-        guard let password, !password.isEmpty else { return [:] }
-        switch kind {
-        case .postgres: return ["PGPASSWORD": password]
-        case .mysql, .mariadb: return ["MYSQL_PWD": password]   // mariadb clients honour it too
-        case .sqlite, .redis: return [:]
+    /// The certificates macOS trusts, in the one form both clients read.
+    private static let systemCertificates = "/etc/ssl/cert.pem"
+
+    /// Environment carrying the password (never passed on argv, which is world-readable)
+    /// and, for Postgres, what protects the connection.
+    public static func environment(client: DumpClient, connection: DumpConnection) -> [String: String] {
+        var environment: [String: String] = [:]
+        let password = connection.password.flatMap { $0.isEmpty ? nil : $0 }
+        switch client {
+        case .postgres:
+            environment["PGPASSWORD"] = password
+            environment["PGSSLMODE"] = connection.tls.rawValue
+            if connection.tls == .verifyCA || connection.tls == .verifyFull {
+                environment["PGSSLROOTCERT"] = systemCertificates
+            }
+            // Dial the tunnel, but check the certificate against the server's own name.
+            if connection.serverName != connection.host { environment["PGHOSTADDR"] = connection.host }
+        case .mysql, .mariadb:
+            environment["MYSQL_PWD"] = password   // mariadb clients honour it too
         }
+        return environment
     }
 
     // MARK: - Per-engine argument builders
 
-    private static func postgresArguments(host: String, port: Int, user: String,
-                                          database: String, options: DumpOptions) -> [String] {
-        var args = ["--host=\(host)", "--port=\(port)", "--username=\(user)", "--no-password", "--no-owner"]
+    static func postgresConnectionArguments(_ connection: DumpConnection) -> [String] {
+        ["--host=\(connection.serverName)", "--port=\(connection.port)", "--username=\(connection.user)", "--no-password"]
+    }
+
+    /// Without `--protocol`, a host of `localhost` makes the client ignore the port and
+    /// use the local socket — a different server whenever the profile's one runs in a
+    /// container.
+    static func mysqlConnectionArguments(_ client: DumpClient, _ connection: DumpConnection) -> [String] {
+        var args = ["--protocol=TCP", "--host=\(connection.host)", "--port=\(connection.port)",
+                    "--user=\(connection.user)", "--default-character-set=utf8mb4"]
+        let verifies = connection.tls == .verifyCA || connection.tls == .verifyFull
+        if client == .mariadb {
+            switch connection.tls {
+            case .disable: args.append("--skip-ssl")
+            case .prefer: args.append("--skip-ssl-verify-server-cert")
+            case .require: args += ["--ssl", "--skip-ssl-verify-server-cert"]
+            case .verifyCA, .verifyFull: args += ["--ssl", "--ssl-verify-server-cert"]
+            }
+        } else {
+            let mode = switch connection.tls {
+            case .disable: "DISABLED"
+            case .prefer: "PREFERRED"
+            case .require: "REQUIRED"
+            case .verifyCA: "VERIFY_CA"
+            case .verifyFull: "VERIFY_IDENTITY"
+            }
+            args.append("--ssl-mode=\(mode)")
+            // MySQL 8's default login needs the server's key when nothing encrypts it.
+            if connection.tls == .disable || connection.tls == .prefer { args.append("--loose-get-server-public-key") }
+        }
+        if verifies { args.append("--ssl-ca=\(systemCertificates)") }
+        return args
+    }
+
+    /// pg_dump reads names as patterns: it folds them to lower case and splits them at
+    /// dots unless quoted, so a table called `Orders` was never found. `*` and `?` keep
+    /// their meaning — they are what someone typing into the field wants.
+    static func postgresPattern(_ name: String) -> String {
+        var result = "", literal = ""
+        func flush() {
+            if !literal.isEmpty { result += "\"" + literal.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+            literal = ""
+        }
+        for character in name {
+            if character == "*" || character == "?" { flush(); result.append(character) } else { literal.append(character) }
+        }
+        flush()
+        return result
+    }
+
+    private static func postgresTablePattern(_ table: String, schemas: [String]) -> String {
+        for schema in schemas where table.hasPrefix(schema + ".") {
+            return postgresPattern(schema) + "." + postgresPattern(String(table.dropFirst(schema.count + 1)))
+        }
+        if let dot = table.firstIndex(of: ".") {
+            return postgresPattern(String(table[..<dot])) + "." + postgresPattern(String(table[table.index(after: dot)...]))
+        }
+        return (schemas.count == 1 ? postgresPattern(schemas[0]) + "." : "") + postgresPattern(table)
+    }
+
+    private static func postgresArguments(_ connection: DumpConnection, options: DumpOptions) -> [String] {
+        var args = postgresConnectionArguments(connection) + ["--no-owner"]
         args.append(options.format == .custom ? "--format=custom" : "--format=plain")
         if options.includeStructure && !options.includeData { args.append("--schema-only") }
         if options.includeData && !options.includeStructure { args.append("--data-only") }
-        if options.dropBeforeCreate {
+        // pg_dump refuses to drop what it isn't also creating.
+        if options.dropBeforeCreate, options.includeStructure {
             args.append("--clean")
             if options.dropIfExists { args.append("--if-exists") }
         }
         if options.createDatabase { args.append("--create") }
         if options.useInsertStatements { args.append("--inserts") }
-        for schema in options.schemas where !schema.isEmpty { args.append("--schema=\(schema)") }
+        let schemas = options.schemas.filter { !$0.isEmpty }
+        for schema in schemas { args.append("--schema=\(postgresPattern(schema))") }
         for table in options.tables where !table.isEmpty {
-            let qualified = table.contains(".") ? table
-                : (options.schemas.count == 1 ? "\(options.schemas[0]).\(table)" : table)
-            args.append("--table=\(qualified)")
+            args.append("--table=\(postgresTablePattern(table, schemas: schemas))")
         }
-        args.append(database)
+        args.append(connection.database)
         return args
     }
 
-    private static func mysqlArguments(host: String, port: Int, user: String,
-                                       database: String, options: DumpOptions) -> [String] {
-        var args = ["--host=\(host)", "--port=\(port)", "--user=\(user)"]
+    private static func mysqlArguments(_ client: DumpClient, _ connection: DumpConnection,
+                                       options: DumpOptions) -> [String] {
+        var args = mysqlConnectionArguments(client, connection)
+        // The tool's own default locks every table for as long as the dump takes. One
+        // snapshot is as consistent and lets the application keep writing.
+        args += ["--single-transaction", "--quick", "--hex-blob"]
+        // Both need privileges an application's account doesn't have, and neither belongs
+        // in a dump meant for another server.
+        args.append("--no-tablespaces")
+        if client == .mysql { args.append("--set-gtid-purged=OFF") }
         if options.includeStructure && !options.includeData { args.append("--no-data") }
         if options.includeData && !options.includeStructure { args.append("--no-create-info") }
-        if options.dropBeforeCreate { args.append("--add-drop-table") }
+        // Dropping is the tool's default, so leaving the option out isn't enough.
+        args.append(options.dropBeforeCreate ? "--add-drop-table" : "--skip-add-drop-table")
         if options.useInsertStatements { args.append("--complete-insert"); args.append("--skip-extended-insert") }
 
         // For MySQL a schema is a database; the schemas field is ignored (the database
         // is the scope). Tables restrict within it.
         let tables = options.tables.filter { !$0.isEmpty }
+        if tables.isEmpty, options.includeStructure, options.includeRoutines { args += ["--routines", "--events"] }
         if !tables.isEmpty {
-            args.append(database)
+            args.append(connection.database)
             args.append(contentsOf: tables)
         } else if options.createDatabase {
             if options.dropBeforeCreate { args.append("--add-drop-database") }
             args.append("--databases")
-            args.append(database)
+            args.append(connection.database)
         } else {
-            args.append(database)
+            args.append(connection.database)
         }
         return args
     }

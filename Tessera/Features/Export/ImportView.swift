@@ -5,9 +5,10 @@ import DBKit
 /// Sheet that restores a dump with psql / pg_restore / mysql.
 struct ImportView: View {
     let context: ExportContext          // same connection details as export
-    let service: DumpService
+    let runner: DumpRunner
     /// Where the running restore reports itself, and where it can be stopped.
     let jobs: BackgroundJobsModel
+    var onImported: () -> Void = {}
     var onClose: () -> Void
 
     @State private var fileURL: URL?
@@ -22,9 +23,7 @@ struct ImportView: View {
     @State private var resultSuccess: Bool?
     @State private var resultMessage = ""
 
-    private var input: RestoreInput {
-        fileURL.map { RestoreInput.detect(fileName: $0.lastPathComponent) } ?? .plainSQL
-    }
+    @State private var input = RestoreInput.plainSQL
     private var binaryName: String { RestoreTool.binaryName(for: context.kind, input: input) }
     private var defaultsKey: String { "tessera.restorePath.\(context.kind.rawValue).\(binaryName)" }
     private var isPostgres: Bool { context.kind == .postgres }
@@ -57,7 +56,7 @@ struct ImportView: View {
                     Text("Options").gridColumnAlignment(.trailing).foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 4) {
                         Toggle("Stop on first error", isOn: $stopOnError)
-                            .disabled(!isPostgres || input == .pgCustom)
+                            .disabled(!isPostgres || singleTransaction)
                         Toggle("Run in a single transaction", isOn: $singleTransaction)
                             .disabled(!isPostgres)
                         if isPostgres, input == .pgCustom {
@@ -88,6 +87,10 @@ struct ImportView: View {
                 }
             }
 
+            if context.isReadOnly {
+                Label("You marked this connection read-only.", systemImage: "lock.fill")
+                    .font(.caption).foregroundStyle(.orange)
+            }
             Label("Importing writes into the target database and can overwrite data.",
                   systemImage: "exclamationmark.triangle")
                 .font(.caption).foregroundStyle(.orange)
@@ -138,6 +141,7 @@ struct ImportView: View {
         panel.directoryURL = ExportSettings.directory
         if panel.runModal() == .OK, let url = panel.url {
             fileURL = url
+            input = .detect(file: url)
             locateBinary()   // the needed tool depends on the file's format
         }
     }
@@ -146,7 +150,7 @@ struct ImportView: View {
         let override = UserDefaults.standard.string(forKey: defaultsKey)
         let serverMajor = context.serverVersion.flatMap(DumpTool.majorVersion)
         Task { @MainActor in
-            binaryPath = await service.locateBest(
+            binaryPath = await runner.locateBest(
                 named: binaryName, engine: context.kind, serverMajor: serverMajor, override: override) ?? ""
             refreshVersion()
         }
@@ -155,7 +159,7 @@ struct ImportView: View {
     private func refreshVersion() {
         guard !binaryPath.isEmpty else { detectedVersion = nil; return }
         let path = binaryPath
-        Task { detectedVersion = await service.version(binaryPath: path) }
+        Task { detectedVersion = await runner.version(binaryPath: path) }
     }
 
     private func persistOverride() {
@@ -185,30 +189,31 @@ struct ImportView: View {
         let detected = input
         // Like the dump: it outlives the sheet, so it goes in the task list, which is
         // also the only place it can be stopped from.
-        let cancellation = DumpService.Cancellation()
+        let cancellation = DumpRunner.Cancellation()
         let job = jobs.start(title: String(localized: "Importing \(fileURL.lastPathComponent)"),
                              detail: String(localized: "Restoring into \(targetDatabase)"),
                              fileURL: fileURL,
                              onCancel: { cancellation.cancel() })
         Task {
-            let result = await service.restore(
-                engine: context.kind, binaryPath: binaryPath,
-                host: context.host, port: context.port, user: context.user,
-                database: targetDatabase, password: context.password,
-                input: detected, fileURL: fileURL, options: options,
-                cancellation: cancellation)
+            let outcome = await runner.restore(engine: context.kind, binaryPath: binaryPath,
+                                               connection: context.connection(database: targetDatabase),
+                                               input: detected, from: fileURL, options: options,
+                                               cancellation: cancellation)
             running = false
-            resultSuccess = result.cancelled ? nil : result.success
-            resultMessage = result.success
-                ? String(localized: "Imported \(fileURL.lastPathComponent)")
-                : result.message
-            if result.cancelled {
-                jobs.finish(job, state: .cancelled)
-            } else if result.success {
+            switch outcome {
+            case .succeeded:
+                resultSuccess = true
+                resultMessage = String(localized: "Imported \(fileURL.lastPathComponent)")
                 jobs.finish(job, state: .succeeded)
-            } else {
-                jobs.finish(job, state: .failed(result.message))
+            case .cancelled:
+                jobs.finish(job, state: .cancelled)
+            case .failed(let failure):
+                resultSuccess = false
+                resultMessage = failure.message
+                jobs.finish(job, state: .failed(failure.message))
             }
+            // Even a failed import may have created something.
+            onImported()
         }
     }
 }

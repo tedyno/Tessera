@@ -355,6 +355,51 @@ class MySQLSessionTests: XCTestCase {
         XCTAssertEqual(after, ["a", "b"])
     }
 
+    func testDumpRoundTrip() async throws {
+        let runner = DumpRunner()
+        guard let dump = await runner.locateBest(kind: kind, serverMajor: nil, override: nil),
+              let client = await runner.locateBest(named: RestoreTool.binaryName(for: kind, input: .plainSQL),
+                                                   engine: kind, serverMajor: nil, override: nil) else {
+            throw XCTSkip("The MySQL client tools are not installed")
+        }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("my-dump-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let env = ProcessInfo.processInfo.environment
+        // By name: the client's shortcut to the local socket would miss the container.
+        let connection = DumpConnection(host: "localhost", port: Int(env["\(prefix)_PORT"] ?? "3306") ?? 3306,
+                                        user: env["\(prefix)_USER"]!, database: env["\(prefix)_DB"]!,
+                                        password: env["\(prefix)_PASSWORD"])
+        let driver = driver!
+        _ = try await driver.execute("DROP TABLE IF EXISTS dump_probe")
+        _ = try await driver.execute("CREATE TABLE dump_probe (id INT PRIMARY KEY, path TEXT, raw VARBINARY(20)) CHARACTER SET utf8mb4")
+        _ = try await driver.execute(#"INSERT INTO dump_probe VALUES (1, 'C:\\new\r\n''x'' 🎉', X'00FF0D0A1A')"#)
+        func content() async throws -> [String?] {
+            try await driver.execute("SELECT path, HEX(raw) FROM dump_probe").rows.flatMap { $0.map(\.text) }
+        }
+        let expected = try await content()
+        for (name, options) in [("a.sql", DumpOptions()), ("a.sql.gz", DumpOptions(gzip: true))] {
+            var options = options
+            options.tables = ["dump_probe"]
+            let file = folder.appendingPathComponent(name)
+            let dumped = await runner.dump(engine: kind, binaryPath: dump, connection: connection, options: options, to: file)
+            XCTAssertEqual(dumped, .succeeded)
+            if !options.gzip, dumped == .succeeded {
+                XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains("DROP TABLE"))
+            }
+            let refused = await runner.restore(engine: kind, binaryPath: client, connection: connection,
+                                               input: .detect(file: file), from: file, options: RestoreOptions())
+            guard case .failed(.tool) = refused else { return XCTFail("\(refused)") }
+            _ = try await driver.execute("DROP TABLE dump_probe")
+            let restored = await runner.restore(engine: kind, binaryPath: client, connection: connection,
+                                                input: .detect(file: file), from: file, options: RestoreOptions())
+            XCTAssertEqual(restored, .succeeded)
+            let after = try await content()
+            XCTAssertEqual(after, expected)
+        }
+        _ = try await driver.execute("DROP TABLE dump_probe")
+    }
+
     func testAccountWithoutAPassword() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let user = env["\(prefix)_EMPTY_USER"] else {
