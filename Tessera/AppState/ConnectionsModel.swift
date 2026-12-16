@@ -44,7 +44,7 @@ final class ConnectionsModel {
     @ObservationIgnored private lazy var organizerWriter =
         SnapshotWriter { [organizerStore] in try? organizerStore.write($0) }
     @ObservationIgnored private lazy var visibilityWriter =
-        SnapshotWriter { [visibilityURL] in try? $0.write(to: visibilityURL, options: [.atomic]) }
+        SnapshotWriter { [visibilityURL] in try? PrivateFile.write($0, to: visibilityURL) }
     /// Finishes the saves still on their way to disk, before the app quits.
     func flushWrites() {
         profileWriter.flush()

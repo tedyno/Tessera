@@ -1,4 +1,5 @@
 import Foundation
+import DBPersistence
 
 /// One open tab, reduced to what recreates it on the next launch — no results,
 /// no live connections, just the shape. Queries don't re-run on restore; a
@@ -57,11 +58,14 @@ enum SavedTabsStore {
 
     static func load() -> SavedTabsDocument? {
         guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(SavedTabsDocument.self, from: data)
+        if let document = try? JSONDecoder().decode(SavedTabsDocument.self, from: data) { return document }
+        // The next save is seconds away and would replace scripts stored nowhere else.
+        StoreBackups.alongside(url).setAside(unreadable: url)
+        return nil
     }
 
     static func save(_ document: SavedTabsDocument) {
         guard let data = try? JSONEncoder().encode(document) else { return }
-        try? data.write(to: url, options: .atomic)
+        try? PrivateFile.write(data, to: url)
     }
 }

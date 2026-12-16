@@ -91,18 +91,7 @@ public actor MySQLDriver: DatabaseDriver {
         let mode = target.profile.tlsMode
         let connection: MySQLConnection
         do {
-            let address = try await resolve(target.endpoint)
-            // The shared singleton group, so no per-connection threads leak.
-            connection = try await MySQLConnection.connect(
-                to: address,
-                username: loginName(for: target),
-                database: target.profile.database,
-                password: target.secrets.databasePassword,
-                tlsConfiguration: makeTLS(mode),
-                serverHostname: NetworkEndpoint.tlsServerName(for: target.profile.host),
-                logger: driverLogger,
-                on: MultiThreadedEventLoopGroup.singleton.next()
-            ).get()
+            connection = try await connect(to: target, at: resolve(target.endpoint)[...])
         } catch {
             throw DatabaseError.connectionFailed(message(for: error))
         }
@@ -134,13 +123,61 @@ public actor MySQLDriver: DatabaseDriver {
         return name + "\0" + emptyResponse + target.profile.database + "\0" + "caching_sha2_password"
     }
 
-    /// Name resolution blocks, so it runs off the cooperative pool.
-    private static func resolve(_ endpoint: NetworkEndpoint) async throws -> SocketAddress {
+    /// `localhost` is `::1` first, while a server often listens on 127.0.0.1 only, so an
+    /// address nobody answers on gives way to the next one.
+    private static func connect(to target: Target, at addresses: ArraySlice<SocketAddress>) async throws -> MySQLConnection {
+        guard let address = addresses.first else {
+            throw DatabaseError.connectionFailed("No address found for “\(target.endpoint.host)”.")
+        }
+        do {
+            // The shared singleton group, so no per-connection threads leak.
+            return try await MySQLConnection.connect(
+                to: address,
+                username: loginName(for: target),
+                database: target.profile.database,
+                password: target.secrets.databasePassword,
+                tlsConfiguration: makeTLS(target.profile.tlsMode),
+                serverHostname: NetworkEndpoint.tlsServerName(for: target.profile.host),
+                logger: driverLogger,
+                on: MultiThreadedEventLoopGroup.singleton.next()
+            ).get()
+        } catch where addresses.count > 1 && isUnreachable(error) && !Task.isCancelled {
+            return try await connect(to: target, at: addresses.dropFirst())
+        }
+    }
+
+    /// Nobody picked up — as opposed to a server that answered and refused.
+    private static func isUnreachable(_ error: Error) -> Bool {
+        if case ChannelError.connectTimeout = error { return true }
+        guard let code = (error as? IOError)?.errnoCode else { return false }
+        return [ECONNREFUSED, EHOSTUNREACH, ENETUNREACH, EHOSTDOWN, ENETDOWN, ETIMEDOUT, EADDRNOTAVAIL].contains(code)
+    }
+
+    /// Every address of the host, in the order the system prefers. Name resolution
+    /// blocks, so it runs off the cooperative pool.
+    private static func resolve(_ endpoint: NetworkEndpoint) async throws -> [SocketAddress] {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(with: Result {
-                    try SocketAddress.makeAddressResolvingHost(endpoint.host, port: endpoint.port)
-                })
+                var hints = addrinfo()
+                hints.ai_socktype = SOCK_STREAM
+                var list: UnsafeMutablePointer<addrinfo>?
+                let status = getaddrinfo(endpoint.host, String(endpoint.port), &hints, &list)
+                defer { if let list { freeaddrinfo(list) } }
+                guard status == 0 else {
+                    return continuation.resume(throwing: DatabaseError.connectionFailed(
+                        "“\(endpoint.host)”: \(String(cString: gai_strerror(status)))"))
+                }
+                var addresses: [SocketAddress] = []
+                for info in sequence(first: list, next: { $0?.pointee.ai_next }) {
+                    guard let info = info?.pointee, let raw = UnsafeRawPointer(info.ai_addr) else { break }
+                    let address: SocketAddress? = switch info.ai_family {
+                    case AF_INET: SocketAddress(raw.load(as: sockaddr_in.self), host: endpoint.host)
+                    case AF_INET6: SocketAddress(raw.load(as: sockaddr_in6.self), host: endpoint.host)
+                    default: nil
+                    }
+                    if let address, !addresses.contains(address) { addresses.append(address) }
+                }
+                continuation.resume(returning: addresses)
             }
         }
     }

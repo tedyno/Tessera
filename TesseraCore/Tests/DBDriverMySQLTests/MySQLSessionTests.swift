@@ -355,6 +355,29 @@ class MySQLSessionTests: XCTestCase {
         XCTAssertEqual(after, ["a", "b"])
     }
 
+    /// The test servers listen on IPv4 only, and `localhost` resolves to `::1` first.
+    func testLocalhostFallsBackToTheAddressThatAnswers() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["\(prefix)_HOST"] == "127.0.0.1" else { throw XCTSkip("Needs a local server") }
+        let port = Int(env["\(prefix)_PORT"] ?? "3306") ?? 3306
+        let profile = ConnectionProfile(name: "t", kind: kind, host: "localhost", port: port,
+                                        database: env["\(prefix)_DB"]!, username: env["\(prefix)_USER"]!)
+        let secrets = Secrets(databasePassword: env["\(prefix)_PASSWORD"])
+        let driver = MySQLDriver()
+        try await driver.connect(profile: profile, secrets: secrets, endpoint: NetworkEndpoint(host: "localhost", port: port))
+        let one = try await driver.execute("SELECT 1", maxRows: nil)
+        XCTAssertEqual(one.rows[0][0].text, "1")
+        await driver.close()
+
+        do {
+            try await driver.connect(profile: profile, secrets: secrets,
+                                     endpoint: NetworkEndpoint(host: "no-such-host.invalid", port: port))
+            XCTFail("expected a failure")
+        } catch DatabaseError.connectionFailed(let message) {
+            XCTAssertTrue(message.contains("no-such-host.invalid"), message)
+        }
+    }
+
     func testGeneratedColumnsAreLeftToTheServer() async throws {
         let driver = driver!
         _ = try await driver.execute("DROP TABLE IF EXISTS generated_probe")
