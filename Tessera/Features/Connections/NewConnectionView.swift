@@ -262,6 +262,14 @@ struct NewConnectionView: View {
                                         Text(resolved.identityFile.map { "key: \($0)" }
                                              ?? String(localized: "No IdentityFile — a password will be used."))
                                             .font(.caption2).foregroundStyle(.secondary)
+                                        let jumps = SSHConfigFile.jumps(to: resolved, in: sshConfigBlocks)
+                                        if !jumps.isEmpty {
+                                            Text("Through \(jumps.map(\.hostName).joined(separator: " → "))")
+                                                .font(.caption2).foregroundStyle(.secondary)
+                                        } else if case .command = resolved.proxy {
+                                            Text("Uses a ProxyCommand, which Tessera can't run. ProxyJump works.")
+                                                .font(.caption2).foregroundStyle(.orange)
+                                        }
                                     }
                                 }
                                 if resolvedAlias?.identityFile == nil, !sshAlias.isEmpty {

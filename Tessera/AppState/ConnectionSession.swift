@@ -358,7 +358,12 @@ final class ConnectionSession: Identifiable {
 
     private static func tunnelDetail(_ ssh: SSHConfig, profile: ConnectionProfile) -> String {
         var lines = ["SSH host: \(ssh.host):\(ssh.port)", "SSH user: \(ssh.username)"]
-        if let alias = ssh.configAlias { lines.append("Config alias: \(alias)") }
+        if let alias = ssh.configAlias {
+            lines.append("Config alias: \(alias)")
+            let blocks = SSHConfigFile.loadDefault()
+            let jumps = SSHConfigFile.jumps(to: SSHConfigFile.resolve(alias, in: blocks), in: blocks)
+            if !jumps.isEmpty { lines.append("Through: \(jumps.map(\.hostName).joined(separator: ", "))") }
+        }
         switch ssh.authMethod {
         case .password: lines.append("Auth: password")
         case .privateKey(let path): lines.append("Auth: key \(path.isEmpty ? "(from ssh config)" : path)")

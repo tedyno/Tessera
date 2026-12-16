@@ -7877,6 +7877,28 @@
           }
         }
       }
+    },
+    "Through %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Přes %@"
+          }
+        }
+      }
+    },
+    "Uses a ProxyCommand, which Tessera can't run. ProxyJump works.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Používá ProxyCommand, který Tessera spustit neumí. ProxyJump funguje."
+          }
+        }
+      }
     }
   },
   "version": "1.0"

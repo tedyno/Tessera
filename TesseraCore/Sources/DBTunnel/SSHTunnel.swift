@@ -11,22 +11,26 @@ import Crypto
 /// SSH server to `remoteHost:remotePort` via a direct-tcpip channel. The database
 /// driver then connects to the returned local endpoint, unaware of SSH.
 public actor SSHTunnel {
-    private var client: SSHClient?
+    /// The server that forwards, preceded by the jump hosts it is reached through.
+    private var clients: [SSHClient] = []
     private var serverChannel: Channel?
     /// Bumped by every start and stop, so that an attempt overtaken by either closes what
     /// it opened instead of leaving a listener nobody knows about.
     private var attempt = 0
     private let hostKeyStore: SSHHostKeyStore
     private let knownHosts: @Sendable () -> SSHKnownHosts
+    private let configBlocks: @Sendable () -> [SSHConfigBlock]
 
     // Shared singleton group so the tunnel never leaks its own event-loop threads.
     private var group: MultiThreadedEventLoopGroup { .singleton }
 
     public init() { self.init(hostKeyStore: .standard(), knownHosts: { .loadDefault() }) }
 
-    init(hostKeyStore: SSHHostKeyStore, knownHosts: @escaping @Sendable () -> SSHKnownHosts) {
+    init(hostKeyStore: SSHHostKeyStore, knownHosts: @escaping @Sendable () -> SSHKnownHosts,
+         config: @escaping @Sendable () -> [SSHConfigBlock] = { SSHConfigFile.loadDefault() }) {
         self.hostKeyStore = hostKeyStore
         self.knownHosts = knownHosts
+        self.configBlocks = config
     }
 
     /// Establishes the tunnel and returns the local endpoint to connect to.
@@ -42,50 +46,13 @@ public actor SSHTunnel {
 
         // A profile may name a ~/.ssh/config alias instead of spelling everything out;
         // resolve it now so later edits to that file are picked up.
-        let ssh = Self.applyingConfigAlias(ssh)
-
-        let auth: SSHAuthenticationMethod
-        switch ssh.authMethod {
-        case .password:
-            auth = .passwordBased(username: ssh.username, password: secrets.sshPassword ?? "")
-        case .privateKey(let path):
-            auth = try Self.privateKeyAuth(username: ssh.username, path: path,
-                                           passphrase: secrets.sshPassphrase)
-        }
-
-        // TOFU host-key checking: a key from ~/.ssh/known_hosts or the app's own
-        // store passes; a first-time host is recorded after the connect succeeds;
-        // a contradicting key aborts with SSHHostKeyMismatchError so the UI can
-        // offer a deliberate "trust the new key".
-        let validator = TOFUHostKeyValidator(
-            host: ssh.host, port: ssh.port,
-            knownHosts: knownHosts(),
-            stored: hostKeyStore.storedKey(host: ssh.host, port: ssh.port))
-
         let client: SSHClient
         do {
-            client = try await SSHClient.connect(
-                host: ssh.host,
-                port: ssh.port,
-                authenticationMethod: auth,
-                hostKeyValidator: .custom(validator),
-                reconnect: .never,
-                channelHandlers: [KeepAliveHandler()])
+            client = try await connect(along: Self.route(ssh, in: configBlocks()), secrets: secrets, attempt: attempt)
         } catch {
-            // The library may wrap the promise failure; the validator's own
-            // record of the mismatch is authoritative either way.
-            if let refusal = validator.currentRefusal { throw refusal }
-            throw DatabaseError.connectionFailed("SSH connect failed: \(error)")
+            if attempt == self.attempt { await stop() }   // the jump hosts it did get into
+            throw error
         }
-        if let firstUse = validator.currentFirstUse {
-            hostKeyStore.record(host: ssh.host, port: ssh.port,
-                                algorithm: firstUse.algorithm, keyBase64: firstUse.keyBase64)
-        }
-        guard attempt == self.attempt, !Task.isCancelled else {
-            try? await client.close()
-            throw CancellationError()
-        }
-        self.client = client
 
         let originator = try SocketAddress(ipAddress: "127.0.0.1", port: 0)
         let bootstrap = ServerBootstrap(group: group)
@@ -137,33 +104,148 @@ public actor SSHTunnel {
 
     public func stop() async {
         attempt += 1
-        let (serverChannel, client) = (serverChannel, client)
+        let (serverChannel, clients) = (serverChannel, clients)
         self.serverChannel = nil
-        self.client = nil
+        self.clients = []
         if let serverChannel { try? await serverChannel.close().get() }
-        if let client { try? await client.close() }
+        for client in clients.reversed() { try? await client.close() }
     }
 
-    /// Fills a config-alias tunnel from `~/.ssh/config`. Anything the file doesn't
-    /// specify falls back to the profile's own fields, then to ssh's own defaults
-    /// (the login user, port 22), so a bare `Host` entry is enough.
-    static func applyingConfigAlias(_ ssh: SSHConfig) -> SSHConfig {
-        guard let alias = ssh.configAlias, !alias.isEmpty else { return ssh }
-        let resolved = SSHConfigFile.resolve(alias, in: SSHConfigFile.loadDefault())
-        var result = ssh
-        result.host = resolved.hostName
-        result.port = resolved.port ?? (ssh.port > 0 ? ssh.port : 22)
-        result.username = resolved.user ?? (ssh.username.isEmpty ? NSUserName() : ssh.username)
-        if let identityFile = resolved.identityFile {
-            result.authMethod = .privateKey(path: identityFile)
+    private func connect(along route: Route, secrets: Secrets, attempt: Int) async throws -> SSHClient {
+        var previous: SSHClient?
+        for hop in route.jumps {
+            previous = try await connect(to: hop, method: Self.authentication(ofJumpHost: hop, for: route.target),
+                                         secrets: Secrets(sshPassphrase: secrets.sshPassphrase),
+                                         through: previous, attempt: attempt)
         }
-        return result
+        do {
+            return try await connect(to: route.target, method: route.target.authMethod, secrets: secrets,
+                                     through: previous, attempt: attempt)
+        } catch DatabaseError.connectionFailed(let message) where route.needsProgram {
+            throw DatabaseError.connectionFailed(message + "\n~/.ssh/config reaches this host with a ProxyCommand, "
+                + "which Tessera can't run. ProxyJump works.")
+        }
     }
 
-    /// Loads an OpenSSH private key from disk and builds the matching auth method.
-    /// Supports ed25519 and RSA keys, encrypted ones via the stored passphrase.
-    private static func privateKeyAuth(username: String, path: String,
-                                       passphrase: String?) throws -> SSHAuthenticationMethod {
+    /// Logs in to one server, directly or through the one before it, and checks its key.
+    ///
+    /// TOFU host-key checking: a key from ~/.ssh/known_hosts or the app's own store
+    /// passes; a first-time host is recorded after the connect succeeds; a contradicting
+    /// key aborts with SSHHostKeyMismatchError so the UI can offer a deliberate "trust the
+    /// new key".
+    private func connect(to server: SSHConfig, method: SSHAuthMethod, secrets: Secrets,
+                         through previous: SSHClient?, attempt: Int) async throws -> SSHClient {
+        let username = server.username
+        let authentication: @Sendable () -> SSHAuthenticationMethod
+        switch method {
+        case .password:
+            let password = secrets.sshPassword ?? ""
+            authentication = { .passwordBased(username: username, password: password) }
+        case .privateKey(let path):
+            let key = try Self.loadKey(at: path, passphrase: secrets.sshPassphrase)
+            authentication = { .custom(SSHKeyOffers(username: username, key: key)) }
+        }
+        let validator = TOFUHostKeyValidator(
+            host: server.host, port: server.port,
+            knownHosts: knownHosts(),
+            stored: hostKeyStore.storedKey(host: server.host, port: server.port))
+
+        let client: SSHClient
+        do {
+            if let previous {
+                client = try await previous.jump(to: SSHClientSettings(
+                    host: server.host, port: server.port,
+                    authenticationMethod: authentication, hostKeyValidator: .custom(validator)))
+            } else {
+                client = try await SSHClient.connect(
+                    host: server.host, port: server.port,
+                    authenticationMethod: authentication(), hostKeyValidator: .custom(validator),
+                    reconnect: .never, channelHandlers: [KeepAliveHandler()])
+            }
+        } catch {
+            // The library may wrap the promise failure; the validator's own
+            // record of the mismatch is authoritative either way.
+            if let refusal = validator.currentRefusal { throw refusal }
+            throw DatabaseError.connectionFailed(Self.message(for: error, server: server, method: method))
+        }
+        if let firstUse = validator.currentFirstUse {
+            hostKeyStore.record(host: server.host, port: server.port,
+                                algorithm: firstUse.algorithm, keyBase64: firstUse.keyBase64)
+        }
+        guard attempt == self.attempt, !Task.isCancelled else {
+            try? await client.close()
+            throw CancellationError()
+        }
+        clients.append(client)
+        return client
+    }
+
+    private static func message(for error: Error, server: SSHConfig, method: SSHAuthMethod) -> String {
+        let place = "\(server.username)@\(server.host):\(server.port)"
+        let offered = if case .password = method { "password" } else { "key" }
+        switch error as? SSHClientError {
+        case .allAuthenticationOptionsFailed:
+            return "The SSH server didn't accept the \(offered) for \(place)."
+        case .unsupportedPasswordAuthentication:
+            return "The SSH server doesn't allow signing in with a password (\(place)). Use a private key."
+        case .unsupportedPrivateKeyAuthentication:
+            return "The SSH server doesn't allow signing in with a key (\(place))."
+        default:
+            return "SSH connection to \(place) failed: \(error)"
+        }
+    }
+
+    // MARK: ~/.ssh/config
+
+    struct Route {
+        var target: SSHConfig
+        var jumps: [SSHConfig] = []
+        /// The file wants a program started to get there.
+        var needsProgram = false
+    }
+
+    /// Fills a config-alias tunnel from `~/.ssh/config`, along with the jump hosts on the
+    /// way. Anything the file doesn't specify falls back to the profile's own fields, then
+    /// to ssh's own defaults (the login user, port 22), so a bare `Host` entry is enough.
+    static func route(_ ssh: SSHConfig, in blocks: @autoclosure () -> [SSHConfigBlock]) -> Route {
+        guard let alias = ssh.configAlias, !alias.isEmpty else { return Route(target: ssh) }
+        let blocks = blocks()
+        let resolved = SSHConfigFile.resolve(alias, in: blocks)
+        var target = ssh
+        target.host = resolved.hostName
+        target.port = resolved.port ?? (ssh.port > 0 ? ssh.port : 22)
+        target.username = resolved.user ?? (ssh.username.isEmpty ? NSUserName() : ssh.username)
+        if let path = firstExisting(resolved.identityFiles) ?? resolved.identityFile {
+            target.authMethod = .privateKey(path: path)
+        }
+        let jumps = SSHConfigFile.jumps(to: resolved, in: blocks).map { hop in
+            SSHConfig(host: hop.hostName, port: hop.port ?? 22, username: hop.user ?? NSUserName(),
+                      authMethod: (firstExisting(hop.identityFiles) ?? hop.identityFile)
+                          .map { .privateKey(path: $0) } ?? .password)
+        }
+        let needsProgram = if case .command = resolved.proxy { true } else { false }
+        return Route(target: target, jumps: jumps, needsProgram: needsProgram)
+    }
+
+    /// A jump host is signed in to with a key only: the profile's password belongs to the
+    /// server behind it. Without a key of its own it gets one of ssh's usual ones, or the
+    /// target's.
+    private static func authentication(ofJumpHost hop: SSHConfig, for target: SSHConfig) throws -> SSHAuthMethod {
+        if case .privateKey = hop.authMethod { return hop.authMethod }
+        if let path = firstExisting(["~/.ssh/id_rsa", "~/.ssh/id_ecdsa", "~/.ssh/id_ed25519"]) {
+            return .privateKey(path: path)
+        }
+        if case .privateKey = target.authMethod { return target.authMethod }
+        throw DatabaseError.connectionFailed(
+            "The jump host \(hop.host) needs a private key. Add an IdentityFile for it to ~/.ssh/config.")
+    }
+
+    private static func firstExisting(_ paths: [String]) -> String? {
+        paths.first { FileManager.default.fileExists(atPath: ($0 as NSString).expandingTildeInPath) }
+    }
+
+    /// Loads a private key from disk, an encrypted one via the stored passphrase.
+    private static func loadKey(at path: String, passphrase: String?) throws -> SSHPrivateKey {
         let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
         let key: String
         do {
@@ -174,27 +256,11 @@ public actor SSHTunnel {
             throw DatabaseError.connectionFailed(
                 "Cannot read the SSH private key at \(path): \(error.localizedDescription)")
         }
-        let decryptionKey = passphrase.flatMap { $0.isEmpty ? nil : Data($0.utf8) }
-
-        var failures: [String] = []
         do {
-            return .ed25519(username: username,
-                            privateKey: try Curve25519.Signing.PrivateKey(
-                                sshEd25519: key, decryptionKey: decryptionKey))
+            return try SSHPrivateKey(text: key, passphrase: passphrase)
         } catch {
-            failures.append("ed25519: \(error)")
+            throw DatabaseError.connectionFailed("Can't use the SSH key at \(path): \(error.message)")
         }
-        do {
-            return .rsa(username: username,
-                        privateKey: try Insecure.RSA.PrivateKey(
-                            sshRsa: key, decryptionKey: decryptionKey))
-        } catch {
-            failures.append("RSA: \(error)")
-        }
-        throw DatabaseError.connectionFailed(
-            "Could not load the SSH key at \(path)"
-            + (decryptionKey == nil ? " (add the passphrase if the key is encrypted)" : "")
-            + " — " + failures.joined(separator: "; "))
     }
 }
 

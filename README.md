@@ -57,7 +57,8 @@ which the whole picture is assembled.
 - **Import / restore** dumps through `psql` / `pg_restore` / `mysql` / `mariadb`. (SQLite has
   no dump pipeline — the database *is* a file; Tessera offers Reveal in Finder instead.)
 - **Export query results** to CSV or JSON.
-- **SSH tunnelling** with password or key authentication (OpenSSH ed25519 and RSA keys).
+- **SSH tunnelling** with password or key authentication (ed25519, ECDSA and RSA keys, PEM files included),
+  straight or through the jump hosts in `~/.ssh/config`.
 - **Secrets stay in the Keychain** — never in a config file, never in the organizer JSON.
 - **Built-in MCP server** — optionally let an AI assistant inspect your schema and run
   queries, gated by per-connection read/write permissions. See below.
