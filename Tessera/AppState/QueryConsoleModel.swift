@@ -1217,7 +1217,7 @@ final class QueryConsoleModel {
             }
             tab.redisCursor = page.cursor
             let appended = RedisGridDisplay.keyListResult(page.keys, truncated: false)
-            tab.result?.rows += appended.rows
+            tab.result?.rows += RedisGridDisplay.newRows(appended.rows, after: tab.result?.rows ?? [])
             tab.result?.isTruncated = page.cursor != "0"
             tab.hasMoreRows = page.cursor != "0"
             tab.resultVersion &+= 1
@@ -1232,10 +1232,10 @@ final class QueryConsoleModel {
         guard let session = session ?? activeSession else { return }
         let command = RedisCommandLine.readCommand(key: key, type: type)
         if let existing = tabs.first(where: {
-            $0.session === session && $0.kind == .console && $0.title == key
+            // Only an untouched one: a command edited since is the user's work.
+            $0.session === session && $0.kind == .console && $0.title == key && $0.sql == command
         }) {
             activate(existing)
-            existing.sql = command
         } else {
             let tab = QueryTab(title: key)
             tab.session = session
@@ -1527,6 +1527,12 @@ final class QueryConsoleModel {
     private func persistHistory() {
         guard let data = historyStore.encode(history) else { return }
         historyWriter.submit(data)
+    }
+
+    /// Finishes the saves still on their way to disk, before the app quits.
+    func flushWrites() {
+        savedQueryWriter.flush()
+        historyWriter.flush()
     }
 
     @ObservationIgnored private lazy var savedQueryWriter =

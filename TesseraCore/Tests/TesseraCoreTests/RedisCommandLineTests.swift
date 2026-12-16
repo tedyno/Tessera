@@ -54,6 +54,45 @@ final class RedisCommandLineTests: XCTestCase {
         }
     }
 
+    /// The console runs line by line, so a raw line break in a key would start a command.
+    func testAKeyCannotSmuggleInACommand() {
+        for key in ["x\nFLUSHALL\n", "x\r\nFLUSHALL", "x\u{2028}FLUSHALL", "x\u{85}FLUSHALL", "nul\u{0}"] {
+            let name = RedisCommandLine.keyName(Array(key.utf8))
+            let command = RedisCommandLine.readCommand(key: name, type: "string")
+            XCTAssertEqual(RedisCommandLine.scriptLines(command).count, 1, command)
+            XCTAssertEqual(RedisCommandLine.tokenizeBytes(command)?.last, Array(key.utf8))
+            XCTAssertEqual(RedisCommandLine.tokenize("GET \(RedisCommandLine.quoteKey(key))"), ["GET", key])
+        }
+    }
+
+    func testEveryKeyNameLeadsBackToItsBytes() {
+        let keys: [[UInt8]] = [[], [0xAC, 0xED, 0x00, 0x05, 0x74], [0xFF], Array("plain".utf8), Array(#""quoted""#.utf8),
+                               Array(#"a\b"c"#.utf8), Array(#""\xac""#.utf8), Array("háček \u{1F600}".utf8),
+                               [0x68, 0xC3], Array("\"\u{301}".utf8)]
+        var names = Set<String>()
+        for key in keys {
+            let name = RedisCommandLine.keyName(key)
+            XCTAssertEqual(RedisCommandLine.keyBytes(name), key, name)
+            XCTAssertTrue(names.insert(name).inserted)
+            let command = RedisCommandLine.readCommand(key: name, type: "string")
+            XCTAssertEqual(RedisCommandLine.tokenizeBytes(command), [Array("GET".utf8), key], command)
+        }
+        XCTAssertEqual(RedisCommandLine.keyName(keys[1]), #""\xac\xed\x00\x05t""#)
+        XCTAssertEqual(RedisCommandLine.keyName(keys[3]), "plain")
+    }
+
+    func testHexAndSingleQuoteEscapes() {
+        XCTAssertEqual(RedisCommandLine.tokenizeBytes(#"SET "\xff\x0A" 'it\'s'"#),
+                       [Array("SET".utf8), [0xFF, 0x0A], Array("it's".utf8)])
+        XCTAssertEqual(RedisCommandLine.tokenize(#"ECHO "\xzz""#), ["ECHO", "xzz"])
+    }
+
+    func testNextPageLeavesOutListedKeys() {
+        let listed = [[Cell("a"), Cell("string")], [Cell("b"), Cell("string")]]
+        let next = [[Cell("b"), Cell("string")], [Cell("c"), Cell("string")], [Cell("c"), Cell("string")]]
+        XCTAssertEqual(RedisGridDisplay.newRows(next, after: listed), [[Cell("c"), Cell("string")]])
+    }
+
     // MARK: Read commands
 
     func testReadCommandPerType() {

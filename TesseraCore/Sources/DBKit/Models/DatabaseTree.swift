@@ -19,7 +19,7 @@ public struct SchemaColumn: Codable, Sendable, Hashable, Identifiable {
     public var isPrimaryKey: Bool
     public var isForeignKey: Bool
     public var isNullable: Bool
-    /// True for serial/identity (Postgres) or AUTO_INCREMENT (MySQL) columns —
+    /// True for serial/identity (Postgres), AUTO_INCREMENT (MySQL) and generated columns —
     /// the database supplies the value, so inserts should omit it.
     public var isAutoIncrement: Bool
     /// Where this foreign key points, when known. Only set for single-column keys;

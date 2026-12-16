@@ -16,6 +16,8 @@ public final class SnapshotWriter: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    /// Held while an operation runs.
+    private let writing = NSLock()
     private var pending: Pending?
     private var draining = false
     private let write: @Sendable (Data) -> Void
@@ -53,19 +55,31 @@ public final class SnapshotWriter: @unchecked Sendable {
         }
         guard startDrain else { return }
         Task.detached(priority: .utility) { [self] in
-            while true {
-                let next: Pending? = lock.withLock {
-                    let queued = pending
-                    pending = nil
-                    if queued == nil { draining = false }
-                    return queued
-                }
-                switch next {
-                case .snapshot(let data): write(data)
-                case .removal: remove?()
-                case nil: return
-                }
+            while drainOne() {}
+        }
+    }
+
+    /// Writes what is still queued before returning. For quitting: the background task
+    /// would be cut off along with the process.
+    public func flush() {
+        while drainOne() {}
+    }
+
+    /// Takes and performs one queued operation. The take happens inside `writing`, so
+    /// operations land in the order they were queued whoever performs them.
+    private func drainOne() -> Bool {
+        writing.withLock {
+            let next: Pending? = lock.withLock {
+                defer { pending = nil }
+                if pending == nil { draining = false }
+                return pending
             }
+            switch next {
+            case .snapshot(let data): write(data)
+            case .removal: remove?()
+            case nil: return false
+            }
+            return true
         }
     }
 }

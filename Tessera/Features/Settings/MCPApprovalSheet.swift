@@ -33,9 +33,13 @@ struct MCPApprovalSheet: View {
                 Button("Decline") { app.mcpApprovals.decline() }
                     .keyboardShortcut(.cancelAction)
                 Button("Allow for 5 min") { app.mcpApprovals.approveForAWhile() }
-                    .help("Stop asking for this connection for the next 5 minutes")
+                    .help(request.kind == .export
+                          ? "Stop asking about exports from this connection for the next 5 minutes"
+                          : "Stop asking for this connection for the next 5 minutes")
+                // No Return shortcut: the prompt comes up over whatever the user is
+                // typing, and the next Return would approve it unread.
                 Button("Allow") { app.mcpApprovals.approve() }
-                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
             }
         }
         .padding(20)

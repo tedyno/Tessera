@@ -5,7 +5,7 @@ public struct EditSource: Equatable, Sendable {
     public var schema: String
     public var table: String
     public var primaryKeys: [String]
-    /// Columns the database fills itself (serial/identity/AUTO_INCREMENT); inserts
+    /// Columns the database fills itself (serial/identity/AUTO_INCREMENT/generated); inserts
     /// omit them and the grid shows a "(generated)" placeholder.
     public var autoIncrementColumns: [String]
 

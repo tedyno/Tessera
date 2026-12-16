@@ -24,8 +24,8 @@ public enum RedisReplyDisplay {
             return scalar(name: "reply", text: text)
         case .integer(let value):
             return scalar(name: "integer", text: String(value))
-        case .bulkString(let text):
-            return scalar(name: "value", text: text)
+        case .bulkString, .binary:
+            return scalar(name: "value", text: reply.displayText)
         case .error(let message):
             // Callers throw on .error before rendering; kept total for safety.
             return scalar(name: "error", text: message)

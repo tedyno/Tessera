@@ -45,6 +45,13 @@ final class ConnectionsModel {
         SnapshotWriter { [organizerStore] in try? organizerStore.write($0) }
     @ObservationIgnored private lazy var visibilityWriter =
         SnapshotWriter { [visibilityURL] in try? $0.write(to: visibilityURL, options: [.atomic]) }
+    /// Finishes the saves still on their way to disk, before the app quits.
+    func flushWrites() {
+        profileWriter.flush()
+        organizerWriter.flush()
+        visibilityWriter.flush()
+    }
+
     private let secretsStore: ProfileSecretsStore
     /// The Keychain can stop to ask the user, and waits as long as they take — never on
     /// the main thread. One queue, so a read sees every write requested before it.
@@ -427,34 +434,14 @@ final class ConnectionsModel {
     /// Rejects no-op moves and moving a container into its own subtree.
     @discardableResult
     func move(nodeID: UUID, toParent parentID: UUID, at index: Int? = nil) -> Bool {
-        guard nodeID != parentID else { return false }
-        guard !organizer.descendants(of: nodeID).contains(parentID) else { return false }
-
-        // When reordering within the same parent, the drop index was computed before
-        // removal; moving a node further down needs the index decremented by one.
-        var targetIndex = index
-        if let index, let location = organizer.location(of: nodeID),
-           location.parent == parentID, location.index < index {
-            targetIndex = index - 1
-        }
-
-        guard let removed = organizer.remove(nodeID) else { return false }
-        if !organizer.insert(removed, toParent: parentID, at: targetIndex) {
-            organizer.append(removed, toParent: defaultParentID ?? UUID())
-            saveOrganizer()
-            return false
-        }
-        saveOrganizer()
-        return true
+        moveBatch(nodeIDs: [nodeID], toParent: parentID, at: index)
     }
 
     /// Moves several nodes under a new parent as one contiguous block (a
-    /// multi-selection drag) — see `OrganizerDocument.moveBatch` for why this isn't
-    /// just `move` called once per id.
+    /// multi-selection drag).
     @discardableResult
     func moveBatch(nodeIDs: [UUID], toParent parentID: UUID, at index: Int? = nil) -> Bool {
-        let ok = organizer.moveBatch(nodeIDs: nodeIDs, toParent: parentID, at: index,
-                                     fallback: defaultParentID ?? UUID())
+        let ok = organizer.moveBatch(nodeIDs: nodeIDs, toParent: parentID, at: index)
         saveOrganizer()
         return ok
     }

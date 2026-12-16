@@ -291,6 +291,12 @@ public final class SQLiteDriver: DatabaseDriver, @unchecked Sendable {
             let bytes = UnsafeRawBufferPointer(start: sqlite3_column_blob(statement, index),
                                                count: Int(sqlite3_column_bytes(statement, index)))
             return Cell(BinaryText.hex(bytes))
+        case SQLITE_FLOAT:
+            // SQLite prints 15 digits, which can be another number — one that no
+            // longer matches the row it came from, or changes in an export.
+            let value = sqlite3_column_double(statement, index)
+            let text = sqlite3_column_text(statement, index).map { String(cString: $0) } ?? ""
+            return Cell(value.isFinite && Double(text) != value ? String(value) : text)
         default:
             // By length: text can hold a NUL.
             guard let text = sqlite3_column_text(statement, index) else { return .null }
@@ -393,8 +399,9 @@ public final class SQLiteDriver: DatabaseDriver, @unchecked Sendable {
             referencesByColumn[from] = ForeignKeyTarget(schema: "main", table: table, column: to)
         }
 
-        // table_info: cid, name, type, notnull, dflt_value, pk (1-based PK ordinal)
-        let info = try run("PRAGMA table_info(\(quoted))", on: db, maxRows: nil)
+        // table_xinfo: cid, name, type, notnull, dflt_value, pk (1-based PK ordinal),
+        // hidden (1 = not in `SELECT *`, 2 and 3 = generated, which table_info leaves out)
+        let info = try run("PRAGMA table_xinfo(\(quoted))", on: db, maxRows: nil)
         let primaryKeyCount = info.rows.filter { ($0.count > 5 ? $0[5].text : "0") != "0" }.count
         let upperSQL = createSQL.uppercased()
         let tableAutoIncrement = upperSQL.contains("AUTOINCREMENT")
@@ -403,7 +410,8 @@ public final class SQLiteDriver: DatabaseDriver, @unchecked Sendable {
         let hasRowID = !upperSQL.contains("WITHOUT ROWID")
         var columns: [SchemaColumn] = []
         for row in info.rows where row.count >= 6 {
-            guard let columnName = row[1].text else { continue }
+            let hidden = row.count > 6 ? row[6].text : nil
+            guard let columnName = row[1].text, hidden != "1" else { continue }
             let declaredType = row[2].text ?? ""
             let isPrimary = (row[5].text ?? "0") != "0"
             // A lone INTEGER PRIMARY KEY aliases the rowid: the database supplies
@@ -416,7 +424,7 @@ public final class SQLiteDriver: DatabaseDriver, @unchecked Sendable {
                 isPrimaryKey: isPrimary,
                 isForeignKey: referencesByColumn[columnName] != nil,
                 isNullable: (row[3].text ?? "0") == "0",
-                isAutoIncrement: isRowIDAlias || (isPrimary && tableAutoIncrement),
+                isAutoIncrement: isRowIDAlias || (isPrimary && tableAutoIncrement) || hidden == "2" || hidden == "3",
                 references: referencesByColumn[columnName]))
         }
 

@@ -2,6 +2,7 @@ import Foundation
 
 /// One key in a SCAN page: name, type, remaining TTL, and a cheap value glimpse.
 public struct RedisKeyInfo: Sendable, Equatable {
+    /// See `RedisCommandLine.keyName`.
     public var key: String
     /// Redis TYPE reply: string, list, set, zset, hash, stream, …
     public var type: String
@@ -52,7 +53,7 @@ public protocol KeyValueDriver: Sendable {
     /// enriched with TYPE and TTL. The returned cursor is "0" when done.
     func scanKeys(matching pattern: String, cursor: String,
                   count: Int) async throws -> (cursor: String, keys: [RedisKeyInfo])
-    /// Deletes the keys; returns how many existed.
+    /// Deletes the keys, given by `RedisCommandLine.keyName`; returns how many existed.
     func deleteKeys(_ keys: [String]) async throws -> Int
 }
 
@@ -74,9 +75,10 @@ public extension KeyValueDriver {
                   maxRounds: Int = 20) async throws -> (cursor: String, keys: [RedisKeyInfo]) {
         var cursor = cursor
         var collected: [RedisKeyInfo] = []
+        var seen = Set<String>()   // SCAN may return a key twice
         for _ in 0..<max(1, maxRounds) {
             let page = try await scanKeys(matching: pattern, cursor: cursor, count: target)
-            collected += page.keys
+            collected += page.keys.filter { seen.insert($0.key).inserted }
             cursor = page.cursor
             if cursor == "0" || collected.count >= target { break }
         }
@@ -89,55 +91,66 @@ public extension KeyValueDriver {
 /// this is unit-tested.
 public enum RedisCommandLine {
     /// Splits a typed command line into arguments, redis-cli style: whitespace
-    /// separates, double quotes group (with \\, \", \n, \r, \t escapes), single
-    /// quotes group literally. Nil for an unbalanced quote — the caller should
-    /// show an error rather than guess.
+    /// separates, double quotes group (with \\, \", \n, \r, \t, \a, \b and \xHH
+    /// escapes), single quotes group literally (but for \'). Nil for an unbalanced
+    /// quote — the caller should show an error rather than guess.
     public static func tokenize(_ line: String) -> [String]? {
-        var tokens: [String] = []
-        var current = ""
-        var started = false
-        var iterator = line.makeIterator()
-        var pending: Character? = nil
+        tokenizeBytes(line)?.map { String(decoding: $0, as: UTF8.self) }
+    }
 
-        func next() -> Character? {
-            if let c = pending { pending = nil; return c }
-            return iterator.next()
+    /// The arguments as they go to the server: `\xHH` can spell what no text can.
+    public static func tokenizeBytes(_ line: String) -> [[UInt8]]? {
+        // By scalar: a combining mark after a quote would make one `Character` of both.
+        let scalars = Array(line.unicodeScalars)
+        var tokens: [[UInt8]] = []
+        var current: [UInt8] = []
+        var started = false
+        var index = 0
+
+        func append(_ scalar: Unicode.Scalar) { current.append(contentsOf: UTF8.encode(scalar)!) }
+        func hexByte(at start: Int) -> UInt8? {
+            guard start + 1 < scalars.count,
+                  scalars[start].properties.isASCIIHexDigit, scalars[start + 1].properties.isASCIIHexDigit
+            else { return nil }
+            return UInt8(String(scalars[start]) + String(scalars[start + 1]), radix: 16)
         }
 
-        while let c = next() {
-            if c.isWhitespace {
-                if started { tokens.append(current); current = ""; started = false }
+        while index < scalars.count {
+            let scalar = scalars[index]
+            index += 1
+            if scalar.properties.isWhitespace {
+                if started { tokens.append(current); current = []; started = false }
                 continue
             }
             started = true
-            switch c {
-            case "\"":
-                var closed = false
-                while let inner = next() {
-                    if inner == "\"" { closed = true; break }
-                    if inner == "\\" {
-                        guard let escaped = next() else { return nil }
-                        switch escaped {
-                        case "n": current.append("\n")
-                        case "r": current.append("\r")
-                        case "t": current.append("\t")
-                        default: current.append(escaped)
-                        }
-                    } else {
-                        current.append(inner)
+            guard scalar == "\"" || scalar == "'" else { append(scalar); continue }
+            var closed = false
+            while !closed, index < scalars.count {
+                let inner = scalars[index]
+                index += 1
+                if inner == scalar {
+                    closed = true
+                } else if inner == "\\", scalar == "'" {
+                    if index < scalars.count, scalars[index] == "'" { index += 1; append("'") } else { append(inner) }
+                } else if inner == "\\" {
+                    guard index < scalars.count else { return nil }
+                    let escaped = scalars[index]
+                    index += 1
+                    switch escaped {
+                    case "n": append("\n")
+                    case "r": append("\r")
+                    case "t": append("\t")
+                    case "a": append("\u{7}")
+                    case "b": append("\u{8}")
+                    case "x":
+                        if let byte = hexByte(at: index) { current.append(byte); index += 2 } else { append(escaped) }
+                    default: append(escaped)
                     }
+                } else {
+                    append(inner)
                 }
-                guard closed else { return nil }
-            case "'":
-                var closed = false
-                while let inner = next() {
-                    if inner == "'" { closed = true; break }
-                    current.append(inner)
-                }
-                guard closed else { return nil }
-            default:
-                current.append(c)
             }
+            guard closed else { return nil }
         }
         if started { tokens.append(current) }
         return tokens
@@ -175,19 +188,76 @@ public enum RedisCommandLine {
             .filter { !$0.isEmpty }
     }
 
-    /// Quotes a key for use in a typed command line when it needs it.
+    /// Quotes a key for use in a typed command line when it needs it. Line breaks are
+    /// escaped: the console runs line by line, so a key's name could otherwise carry a
+    /// command of its own.
     public static func quoteKey(_ key: String) -> String {
-        guard key.contains(where: { $0.isWhitespace || $0 == "\"" || $0 == "'" }) || key.isEmpty
-        else { return key }
-        return "\"" + key
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        let isPlain = !key.isEmpty && key.unicodeScalars.allSatisfy {
+            !$0.properties.isWhitespace && $0 != "\"" && $0 != "'" && !needsEscape($0)
+        }
+        return isPlain ? key : quoted(Array(key.utf8))
     }
 
-    /// The command a key of `type` opens with in a console tab — bounded reads
+    private static func needsEscape(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .control, .lineSeparator, .paragraphSeparator: true
+        default: false
+        }
+    }
+
+    /// The bytes as one double-quoted argument; what isn't printable text becomes `\xHH`.
+    static func quoted(_ bytes: [UInt8]) -> String { "\"" + escaped(bytes, quotes: true) + "\"" }
+
+    /// The bytes as text, with `\xHH` for what isn't.
+    public static func escaped(_ bytes: [UInt8], quotes: Bool = false) -> String {
+        var out = ""
+        var decoder = UTF8()
+        var index = 0
+        while index < bytes.count {
+            var rest = bytes[index...].makeIterator()
+            let scalar: Unicode.Scalar? = if case .scalarValue(let value) = decoder.decode(&rest) { value } else { nil }
+            decoder = UTF8()
+            if let scalar, !needsEscape(scalar) {
+                if quotes, scalar == "\"" || scalar == "\\" { out += "\\" }
+                out.unicodeScalars.append(scalar)
+                index += UTF8.width(scalar)
+                continue
+            }
+            let length = scalar.map(UTF8.width) ?? 1
+            for byte in bytes[index..<(index + length)] {
+                switch byte {
+                case 0x0A: out += "\\n"
+                case 0x0D: out += "\\r"
+                case 0x09: out += "\\t"
+                default: out += (byte < 16 ? "\\x0" : "\\x") + String(byte, radix: 16)
+                }
+            }
+            index += length
+        }
+        return out
+    }
+
+    // MARK: Key names
+
+    /// How a key is shown and passed around. Redis keys are bytes: plain text stays as
+    /// it is, anything else — and text that starts with a quote — is written the way
+    /// the console would take it, so `keyBytes` can always tell which key was meant.
+    public static func keyName(_ bytes: [UInt8]) -> String {
+        guard let text = String(validating: bytes, as: UTF8.self), !text.hasPrefix("\""),
+              !text.unicodeScalars.contains(where: needsEscape) else { return quoted(bytes) }
+        return text
+    }
+
+    /// The key behind a `keyName`.
+    public static func keyBytes(_ name: String) -> [UInt8] {
+        guard name.hasPrefix("\""), let tokens = tokenizeBytes(name), tokens.count == 1 else { return Array(name.utf8) }
+        return tokens[0]
+    }
+
+    /// The command the key named `key` (a `keyName`) opens with in a console tab — bounded reads
     /// for the collection types so a huge value can't flood the grid.
     public static func readCommand(key: String, type: String, limit: Int = 500) -> String {
-        let quoted = quoteKey(key)
+        let quoted = key.hasPrefix("\"") ? key : quoteKey(key)
         switch type.lowercased() {
         case "string": return "GET \(quoted)"
         case "list": return "LRANGE \(quoted) 0 \(limit - 1)"
@@ -219,5 +289,11 @@ public enum RedisGridDisplay {
             },
             isTruncated: truncated,
             returnsRows: true)
+    }
+
+    /// The rows of a next page that aren't listed yet: SCAN may return a key twice.
+    public static func newRows(_ rows: [[Cell]], after listed: [[Cell]]) -> [[Cell]] {
+        var seen = Set(listed.compactMap { $0.first?.text })
+        return rows.filter { $0.first?.text.map { seen.insert($0).inserted } ?? true }
     }
 }

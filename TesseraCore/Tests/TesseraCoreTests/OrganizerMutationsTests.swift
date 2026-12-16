@@ -119,7 +119,7 @@ final class MoveBatchTests: XCTestCase {
         let refs = (0..<3).map { _ in ConnectionRef(profileID: UUID()) }
         for ref in refs { document.append(.connection(ref), toParent: source.id) }
 
-        let ok = document.moveBatch(nodeIDs: refs.map(\.id), toParent: target.id, fallback: workspace.id)
+        let ok = document.moveBatch(nodeIDs: refs.map(\.id), toParent: target.id)
 
         XCTAssertTrue(ok)
         guard case .folder(let movedTarget)? = document.node(id: target.id) else {
@@ -141,7 +141,7 @@ final class MoveBatchTests: XCTestCase {
 
         // Move the first two (indices 0, 1) to the end (index 4, i.e. past the last).
         let ok = document.moveBatch(nodeIDs: [refs[0].id, refs[1].id],
-                                    toParent: folder.id, at: 4, fallback: workspace.id)
+                                    toParent: folder.id, at: 4)
 
         XCTAssertTrue(ok)
         guard case .folder(let reordered)? = document.node(id: folder.id) else {
@@ -160,7 +160,7 @@ final class MoveBatchTests: XCTestCase {
         // Selecting both `outer` and its child `inner` should move only `outer`
         // (which already carries `inner` with it) — moving `inner` separately too
         // would be redundant and would otherwise orphan/duplicate it.
-        let ok = document.moveBatch(nodeIDs: [outer.id, inner.id], toParent: target.id, fallback: workspace.id)
+        let ok = document.moveBatch(nodeIDs: [outer.id, inner.id], toParent: target.id)
 
         XCTAssertTrue(ok)
         guard case .folder(let movedTarget)? = document.node(id: target.id) else {
@@ -169,6 +169,27 @@ final class MoveBatchTests: XCTestCase {
         XCTAssertEqual(movedTarget.children.map(\.id), [outer.id])
         XCTAssertNotNil(document.node(id: inner.id))
         XCTAssertEqual(document.location(of: inner.id)?.parent, outer.id)
+    }
+
+    /// The first workspace used to be the fallback, which a moved folder could itself
+    /// contain — and then everything in it was gone.
+    func testNothingIsLostWhenTheTargetRefuses() {
+        let inner = ConnectionRef(profileID: UUID())
+        let folder = Folder(name: "F", children: [.connection(inner)])
+        let loner = ConnectionRef(profileID: UUID())
+        var document = OrganizerDocument(
+            workspaces: [Workspace(name: "W", children: [.folder(folder), .connection(loner)])])
+        let before = document
+
+        XCTAssertFalse(document.moveBatch(nodeIDs: [folder.id], toParent: OrganizerDocument.looseParentID))
+        XCTAssertFalse(document.moveBatch(nodeIDs: [folder.id], toParent: UUID()))
+        XCTAssertFalse(document.moveBatch(nodeIDs: [loner.id], toParent: inner.id))
+        XCTAssertEqual(document, before)
+
+        // What can move does; the folder stays put.
+        XCTAssertFalse(document.moveBatch(nodeIDs: [folder.id, loner.id], toParent: OrganizerDocument.looseParentID))
+        XCTAssertEqual(document.looseConnections.map(\.id), [loner.id])
+        XCTAssertNotNil(document.node(id: folder.id))
     }
 
     func testDropAtEndWithNilIndexAppendsAll() {
@@ -181,7 +202,7 @@ final class MoveBatchTests: XCTestCase {
         let refs = (0..<2).map { _ in ConnectionRef(profileID: UUID()) }
         for ref in refs { document.append(.connection(ref), toParent: source.id) }
 
-        let ok = document.moveBatch(nodeIDs: refs.map(\.id), toParent: target.id, at: nil, fallback: workspace.id)
+        let ok = document.moveBatch(nodeIDs: refs.map(\.id), toParent: target.id, at: nil)
 
         XCTAssertTrue(ok)
         guard case .folder(let movedTarget)? = document.node(id: target.id) else {

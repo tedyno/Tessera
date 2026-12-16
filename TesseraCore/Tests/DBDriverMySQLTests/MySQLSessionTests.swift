@@ -355,6 +355,19 @@ class MySQLSessionTests: XCTestCase {
         XCTAssertEqual(after, ["a", "b"])
     }
 
+    func testGeneratedColumnsAreLeftToTheServer() async throws {
+        let driver = driver!
+        _ = try await driver.execute("DROP TABLE IF EXISTS generated_probe")
+        _ = try await driver.execute("""
+            CREATE TABLE generated_probe (id INT AUTO_INCREMENT PRIMARY KEY, a INT, made DATETIME DEFAULT CURRENT_TIMESTAMP,
+                                          v INT AS (a * 2) VIRTUAL, s INT AS (a * 3) STORED)
+            """)
+        let tree = try await driver.fetchSchema()
+        let columns = tree.schemas.flatMap(\.tables).first { $0.name == "generated_probe" }?.columns ?? []
+        XCTAssertEqual(columns.map(\.isAutoIncrement), [true, false, false, true, true])
+        _ = try await driver.execute("DROP TABLE generated_probe")
+    }
+
     func testDumpRoundTrip() async throws {
         let runner = DumpRunner()
         guard let dump = await runner.locateBest(kind: kind, serverMajor: nil, override: nil),

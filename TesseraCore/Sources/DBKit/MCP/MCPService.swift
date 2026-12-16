@@ -30,9 +30,21 @@ public struct MCPService: Sendable {
     /// Handles one JSON-RPC message. Returns nil for notifications (no reply).
     public func handle(_ data: Data) async -> Data? {
         let decoder = JSONDecoder()
-        guard let request = try? decoder.decode(JSONRPCRequest.self, from: data) else {
-            return encode(JSONRPCResponse(id: nil, error: .invalidRequest("Malformed JSON-RPC request.")))
+        if let request = try? decoder.decode(JSONRPCRequest.self, from: data) {
+            return await respond(to: request).map(encode)
         }
+        // Revision 2025-03-26 lets a client send several messages at once.
+        if let batch = try? decoder.decode([JSONRPCRequest].self, from: data), !batch.isEmpty {
+            var responses: [JSONRPCResponse] = []
+            for request in batch {
+                if let response = await respond(to: request) { responses.append(response) }
+            }
+            return responses.isEmpty ? nil : encode(responses)
+        }
+        return encode(JSONRPCResponse(id: nil, error: .invalidRequest("Malformed JSON-RPC request.")))
+    }
+
+    private func respond(to request: JSONRPCRequest) async -> JSONRPCResponse? {
         if request.isNotification {
             return nil   // e.g. "notifications/initialized"
         }
@@ -56,7 +68,7 @@ public struct MCPService: Sendable {
         default:
             response = JSONRPCResponse(id: request.id, error: .methodNotFound(request.method))
         }
-        return encode(response)
+        return response
     }
 
     private func initializeResult(_ requested: String?) -> JSONValue {
@@ -131,13 +143,13 @@ public struct MCPService: Sendable {
             let info = try await requireConnection(connection)
             let table = try string(arguments, "table")
             let schema = arguments["schema"]?.stringValue
-            let limit = arguments["limit"]?.intValue ?? 20
+            let limit = try limit(arguments) ?? 20
             let engine = try engine(of: info)
             guard !engine.isKeyValue else {
                 throw MCPToolError("Redis has no tables to sample — read keys with run_query (e.g. SCAN 0, GET key).")
             }
             let target = SchemaDDL.qualified(schema: schema, table: table, for: engine)
-            let sql = "SELECT * FROM \(target) LIMIT \(max(1, limit))"
+            let sql = "SELECT * FROM \(target) LIMIT \(limit)"
             return try encodeJSON(await source.runReadQuery(connection: connection, sql: sql, limit: limit))
 
         case "explain_query":
@@ -182,7 +194,7 @@ public struct MCPService: Sendable {
             }
             return try encodeJSON(await source.exportResult(
                 connection: connection, sql: statement, format: format.lowercased(),
-                limit: arguments["limit"]?.intValue))
+                limit: try limit(arguments)))
 
         case "export_diagram":
             let connection = try string(arguments, "connection")
@@ -308,7 +320,7 @@ public struct MCPService: Sendable {
 
         switch access {
         case .readOnly:
-            let limit = arguments["limit"]?.intValue
+            let limit = try limit(arguments)
             return try encodeJSON(await source.runReadQuery(connection: connection,
                                                             sql: statement, limit: limit))
         case .write:
@@ -338,6 +350,14 @@ public struct MCPService: Sendable {
                                + "is not enabled for it in Tessera.")
         }
         return info
+    }
+
+    private func limit(_ arguments: [String: JSONValue]) throws -> Int? {
+        guard let value = arguments["limit"], value != .null else { return nil }
+        guard let limit = value.intValue, limit > 0 else {
+            throw MCPToolError("“limit” must be a whole number above zero.")
+        }
+        return limit
     }
 
     private func stringList(_ arguments: [String: JSONValue], _ key: String) -> [String] {
@@ -371,12 +391,13 @@ public struct MCPService: Sendable {
         ])
     }
 
+    /// Straight to the text a result is sent as: a detour through `JSONValue` would
+    /// hold a large result three times over.
     private func encodeJSON<T: Encodable>(_ value: T) throws -> JSONValue {
-        let data = try JSONEncoder().encode(value)
-        return try JSONDecoder().decode(JSONValue.self, from: data)
+        .string(String(decoding: try JSONEncoder().encode(value), as: UTF8.self))
     }
 
-    private func encode(_ response: JSONRPCResponse) -> Data {
+    private func encode<T: Encodable>(_ response: T) -> Data {
         (try? JSONEncoder().encode(response)) ?? Data("{}".utf8)
     }
 }

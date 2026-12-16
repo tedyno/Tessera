@@ -58,4 +58,15 @@ final class GridDisplayTests: XCTestCase {
         XCTAssertEqual(GridDisplay.sorted([0, 1, 2], rows: data, column: 0, ascending: true, numeric: false), [2, 0, 1])
         XCTAssertEqual(GridDisplay.sorted([0, 1, 2], rows: data, column: 0, ascending: false, numeric: false), [0, 2, 1])
     }
+
+    func testNumericSortBeyondDoublePrecisionAndOddValues() {
+        func order(_ values: [String], ascending: Bool = true) -> [String] {
+            let rows = values.map { [Cell($0)] }
+            return GridDisplay.sorted(Array(rows.indices), rows: rows, column: 0,
+                                      ascending: ascending, numeric: true).map { values[$0] }
+        }
+        XCTAssertEqual(order(["9007199254740993", "9007199254740992"]), ["9007199254740992", "9007199254740993"])
+        XCTAssertEqual(order(["NaN", "2", "abc", "-1", "10"]), ["-1", "2", "10", "NaN", "abc"])
+        XCTAssertEqual(order(["NaN", "2", "abc", "-1"], ascending: false), ["abc", "NaN", "2", "-1"])
+    }
 }

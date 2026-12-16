@@ -11,6 +11,12 @@ public actor MCPHTTPServer {
     public typealias Handler = @Sendable (Data) async -> Data?
 
     private var channel: Channel?
+    /// The connections accepted by `channel`. Closing the listener leaves them open, and
+    /// each would keep answering to the token it was accepted under.
+    private var clients = ClientChannels()
+    private var configuration: (port: Int, token: String)?
+    /// Counts starts and stops, so a start overtaken while binding steps back.
+    private var attempt = 0
     private let group: MultiThreadedEventLoopGroup = .singleton
 
     public private(set) var isRunning = false
@@ -18,13 +24,22 @@ public actor MCPHTTPServer {
 
     public init() {}
 
+    /// Does nothing when already running on this port with this token: restarting would
+    /// cut off requests in progress. Throws `CancellationError` when a later `start` or
+    /// `stop` overtook it.
     public func start(port: Int, token: String, handler: @escaping Handler) async throws {
+        if isRunning, let configuration, configuration == (port, token) { return }
         await stop()
+        let mine = attempt
+        let clients = ClientChannels()
         let bootstrap = ServerBootstrap(group: group)
             .serverChannelOption(ChannelOptions.backlog, value: 16)
             .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
             .childChannelInitializer { channel in
-                channel.pipeline.configureHTTPServerPipeline().flatMap {
+                clients.add(channel)
+                // NIO's own pipelining help stops reading while a request is answered,
+                // and with that stops noticing a client that hung up.
+                return channel.pipeline.configureHTTPServerPipeline(withPipeliningAssistance: false).flatMap {
                     channel.pipeline.addHandler(MCPRequestHandler(token: token, handler: handler))
                 }
             }
@@ -32,16 +47,53 @@ public actor MCPHTTPServer {
 
         // Loopback only — never 0.0.0.0.
         let bound = try await bootstrap.bind(host: "127.0.0.1", port: port).get()
+        guard mine == attempt else {
+            try? await bound.close()
+            clients.closeAll()
+            throw CancellationError()
+        }
         channel = bound
+        self.clients = clients
+        configuration = (port, token)
         // Port 0 means "pick one" — report what we actually got.
         self.port = bound.localAddress?.port ?? port
         isRunning = true
     }
 
     public func stop() async {
-        if let channel { try? await channel.close() }
+        attempt += 1
+        let (listener, accepted) = (channel, clients)
         channel = nil
+        clients = ClientChannels()
+        configuration = nil
         isRunning = false
+        if let listener { try? await listener.close() }
+        accepted.closeAll()
+    }
+}
+
+/// The open connections of one listener.
+private final class ClientChannels: @unchecked Sendable {
+    private let lock = NSLock()
+    private var channels: [ObjectIdentifier: Channel] = [:]
+    private var isClosed = false
+
+    func add(_ channel: Channel) {
+        let id = ObjectIdentifier(channel)
+        let accepted = lock.withLock {
+            if !isClosed { channels[id] = channel }
+            return !isClosed
+        }
+        guard accepted else { return channel.close(promise: nil) }
+        channel.closeFuture.whenComplete { [self] _ in lock.withLock { channels[id] = nil } }
+    }
+
+    func closeAll() {
+        let open = lock.withLock {
+            isClosed = true
+            return Array(channels.values)
+        }
+        for channel in open { channel.close(promise: nil) }
     }
 }
 
@@ -60,16 +112,31 @@ private final class MCPRequestHandler: ChannelInboundHandler, @unchecked Sendabl
     private let token: String
     private let handler: MCPHTTPServer.Handler
 
+    /// The request being answered.
+    private var work: Task<Void, Never>?
+    /// Requests sent before the previous one was answered; answered in order.
+    private var waiting: [(payload: Data, keepAlive: Bool, rejection: Rejection?)] = []
+    private static let maxWaiting = 16
+    private typealias Rejection = (status: HTTPResponseStatus, message: String)
     private var body: ByteBuffer?
     private var keepAlive = true
     /// Set as soon as the request is known to be refusable. The body is then
     /// discarded rather than buffered, so a caller without a token can never make
     /// this process hold their payload in memory.
-    private var rejection: (status: HTTPResponseStatus, message: String)?
+    private var rejection: Rejection?
 
     init(token: String, handler: @escaping MCPHTTPServer.Handler) {
         self.token = token
         self.handler = handler
+    }
+
+    /// Nobody is left to read the answer, so the query stops and a prompt still waiting
+    /// for approval goes away — approved later, it would run behind the client's back.
+    func channelInactive(context: ChannelHandlerContext) {
+        work?.cancel()
+        work = nil
+        waiting = []
+        context.fireChannelInactive()
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
@@ -89,14 +156,23 @@ private final class MCPRequestHandler: ChannelInboundHandler, @unchecked Sendabl
         case .end:
             let payload = body.map { Data($0.readableBytesView) } ?? Data()
             body = nil
-            if let rejection {
-                self.rejection = nil
-                // Never keep a refused connection alive.
-                write(channel: context.channel, status: rejection.status,
-                      body: Data(#"{"error":"\#(rejection.message)"}"#.utf8), close: true)
-            } else {
-                dispatch(channel: context.channel, payload: payload)
-            }
+            guard waiting.count < Self.maxWaiting else { return context.close(promise: nil) }
+            waiting.append((payload, keepAlive, rejection))
+            rejection = nil
+            answerNext(channel: context.channel)
+        }
+    }
+
+    private func answerNext(channel: Channel) {
+        guard work == nil, !waiting.isEmpty else { return }
+        let request = waiting.removeFirst()
+        if let rejection = request.rejection {
+            waiting = []
+            // Never keep a refused connection alive.
+            write(channel: channel, status: rejection.status,
+                  body: Data(#"{"error":"\#(rejection.message)"}"#.utf8), close: true)
+        } else {
+            dispatch(channel: channel, payload: request.payload, keepAlive: request.keepAlive)
         }
     }
 
@@ -116,17 +192,18 @@ private final class MCPRequestHandler: ChannelInboundHandler, @unchecked Sendabl
         return nil
     }
 
-    private func dispatch(channel: Channel, payload: Data) {
+    private func dispatch(channel: Channel, payload: Data, keepAlive: Bool) {
         let handler = self.handler
-        let keepAlive = self.keepAlive
         // A query can run for a while and the client may hang up meanwhile, so the
         // reply is written to the channel — a context is not valid across the hop.
-        Task {
+        work = Task {
             let reply = await handler(payload)
             channel.eventLoop.execute {
+                self.work = nil
                 // A notification has no reply; acknowledge it with 202.
                 self.write(channel: channel, status: reply == nil ? .accepted : .ok,
                            body: reply ?? Data(), close: !keepAlive)
+                if keepAlive { self.answerNext(channel: channel) }
             }
         }
     }

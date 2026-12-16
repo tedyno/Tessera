@@ -7855,6 +7855,17 @@
           }
         }
       }
+    },
+    "Stop asking about exports from this connection for the next 5 minutes": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Příštích 5 minut se neptat na exporty z tohoto připojení"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

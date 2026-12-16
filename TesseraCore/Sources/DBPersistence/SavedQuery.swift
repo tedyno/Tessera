@@ -45,7 +45,9 @@ public struct SavedQueryStore: Sendable {
         guard let data = try? Data(contentsOf: fileURL) else { return [] }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode([SavedQuery].self, from: data)) ?? []
+        if let queries = try? decoder.decode([SavedQuery].self, from: data) { return queries }
+        StoreBackups.alongside(fileURL).setAside(unreadable: fileURL)
+        return []
     }
 
     /// Encodes to JSON bytes. Split from `write` so a caller can encode on its own
@@ -60,6 +62,7 @@ public struct SavedQueryStore: Sendable {
 
     /// Writes pre-encoded bytes to the saved-queries file. Safe to call off the main actor.
     public func write(_ data: Data) {
+        StoreBackups.alongside(fileURL).capture(fileURL)
         try? PrivateFile.write(data, to: fileURL)
     }
 

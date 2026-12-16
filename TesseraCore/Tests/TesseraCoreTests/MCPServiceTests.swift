@@ -329,6 +329,32 @@ final class MCPServiceTests: XCTestCase {
         XCTAssertTrue(text.contains("declined"))
     }
 
+    func testLimitMustBePositive() async throws {
+        let source = FakeSource(connections: [MCPConnectionInfo(name: "shop", engine: "postgres", database: "shop",
+                                                                canWrite: false, isConnected: true)])
+        for limit in ["-5", "0", "1e300"] {
+            let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_query","#
+                + #""arguments":{"connection":"shop","sql":"SELECT 1","limit":\#(limit)}}}"#
+            let reply = await MCPService(source: source).handle(Data(request.utf8))
+            XCTAssertTrue(String(decoding: try XCTUnwrap(reply), as: UTF8.self).contains("above zero"), limit)
+        }
+        let queries = await source.readQueries
+        XCTAssertEqual(queries, [])
+    }
+
+    func testBatchAndMalformedRequests() async throws {
+        let service = MCPService(source: FakeSource(connections: []))
+        let batch = #"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},"#
+            + #"{"jsonrpc":"2.0","id":"b","method":"ping"}]"#
+        let reply = await service.handle(Data(batch.utf8))
+        let answers = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(reply)) as? [[String: Any]])
+        XCTAssertEqual(answers.count, 2)
+
+        let broken = await service.handle(Data("nonsense".utf8))
+        let answer = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(broken)) as? [String: Any])
+        XCTAssertTrue(answer["id"] is NSNull, "the id is required, null when unknown")
+    }
+
     func testDeclinedWriteSurfacesAsError() async throws {
         let source = FakeSource(connections: [writable])
         await source.setApproveWrites(false)
@@ -342,4 +368,33 @@ final class MCPServiceTests: XCTestCase {
 
 private extension FakeSource {
     func setApproveWrites(_ value: Bool) { approveWrites = value }
+}
+
+final class MCPConnectionNamesTests: XCTestCase {
+    private func entry(_ name: String, _ path: [String], _ database: String = "shop") -> MCPConnectionNames.Entry {
+        .init(id: UUID(), name: name, path: path, database: database)
+    }
+
+    func testEveryConnectionKeepsANameOfItsOwn() {
+        let entries = [
+            entry("prod", ["Acme", "DB"]), entry("prod", ["Beta", "DB"]),   // same folder name
+            entry("prod", ["Beta", "Old"]), entry("local", []),
+            entry("prod (Old)", ["X"]),                                     // named like a label
+            entry("twin", ["T"]), entry("twin", ["T"]),                     // nothing tells them apart
+        ]
+        let names = MCPConnectionNames.unique(entries)
+        XCTAssertEqual(Set(names.values), Set(entries.map(\.id)))
+        XCTAssertEqual(names["local"], entries[3].id)
+        XCTAssertEqual(names["prod (Acme / DB / shop)"], entries[0].id)
+        XCTAssertEqual(names["prod (Beta / DB / shop)"], entries[1].id)
+        XCTAssertNil(names["prod"])
+    }
+}
+
+final class MCPJSONTests: XCTestCase {
+    func testNumbersThatDoNotFitAreNotIntegers() {
+        XCTAssertNil(JSONValue.number(1e300).intValue)
+        XCTAssertNil(JSONValue.number(-.infinity).intValue)
+        XCTAssertEqual(JSONValue.number(20.9).intValue, 20)
+    }
 }

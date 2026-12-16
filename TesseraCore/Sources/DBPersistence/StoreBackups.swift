@@ -52,6 +52,20 @@ public struct StoreBackups: Sendable {
         prune(name: name, ext: ext)
     }
 
+    /// Keeps a copy of a file that could not be read, before the next save replaces it.
+    /// One copy per version of the file, however often it is tried.
+    public func setAside(unreadable fileURL: URL) {
+        let fileManager = FileManager.default
+        guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else { return }
+        let modified = (try? fileManager.attributesOfItem(atPath: fileURL.path)[.modificationDate]) as? Date
+        let stamp = Int((modified ?? Date()).timeIntervalSince1970)
+        let copy = directory.appendingPathComponent(
+            "\(fileURL.deletingPathExtension().lastPathComponent).unreadable-\(stamp).\(fileURL.pathExtension)")
+        guard !fileManager.fileExists(atPath: copy.path) else { return }
+        try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        try? PrivateFile.write(data, to: copy)
+    }
+
     /// Daily snapshots of one store, newest first.
     public func snapshots(of name: String, ext: String = "json") -> [URL] {
         let all = (try? FileManager.default.contentsOfDirectory(

@@ -374,6 +374,13 @@ public actor MySQLDriver: DatabaseDriver {
 
     // MARK: Schema
 
+    /// Going by `information_schema.columns.extra`. `DEFAULT_GENERATED` only marks a
+    /// default that is an expression; such a column takes values.
+    static func isSupplied(byServer extra: String) -> Bool {
+        let extra = extra.uppercased()
+        return ["AUTO_INCREMENT", "VIRTUAL GENERATED", "STORED GENERATED", "PERSISTENT"].contains(where: extra.contains)
+    }
+
     public func fetchSchema() async throws -> DatabaseTree {
         guard let database = target?.profile.database else { throw DatabaseError.notConnected }
 
@@ -433,7 +440,7 @@ public actor MySQLDriver: DatabaseDriver {
                     isPrimaryKey: (row[4].text ?? "") == "PRI",
                     isForeignKey: foreignKeys.contains("\(table).\(name)"),
                     isNullable: (row[3].text ?? "YES") == "YES",
-                    isAutoIncrement: (row[5].text ?? "").lowercased().contains("auto_increment"),
+                    isAutoIncrement: Self.isSupplied(byServer: row[5].text ?? ""),
                     references: references["\(table).\(name)"]))
         }
 

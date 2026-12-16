@@ -22,22 +22,13 @@ final class MCPBridge: MCPDataSource {
 
     // MARK: Exposed connections
 
-    /// Profiles that opted in, keyed by a name unique among them (two connections
-    /// may share a name in different folders, so those get their folder appended).
+    /// Profiles that opted in, keyed by a name of their own (see `MCPConnectionNames`).
     private var exposed: [String: ConnectionProfile] {
         let profiles = app.connections.profiles.filter(\.allowsMCPRead)
-        var counts: [String: Int] = [:]
-        for profile in profiles { counts[profile.name, default: 0] += 1 }
-        var result: [String: ConnectionProfile] = [:]
-        for profile in profiles {
-            if counts[profile.name] == 1 {
-                result[profile.name] = profile
-            } else {
-                let folder = app.connections.path(forProfile: profile.id).last ?? profile.database
-                result["\(profile.name) (\(folder))"] = profile
-            }
-        }
-        return result
+        let names = MCPConnectionNames.unique(profiles.map {
+            .init(id: $0.id, name: $0.name, path: app.connections.path(forProfile: $0.id), database: $0.database)
+        })
+        return names.compactMapValues { id in profiles.first { $0.id == id } }
     }
 
     private func info(name: String, profile: ConnectionProfile) -> MCPConnectionInfo {
@@ -218,8 +209,8 @@ final class MCPBridge: MCPDataSource {
                                 detail: sql, outcome: "auto-approved (approval not required)")
         } else {
             let outcome = await app.mcpApprovals.request(
-                title: String(localized: "\(app.mcpClientLabel) wants to modify “\(connection)”"),
-                connection: connection, detail: sql)
+                .write, title: String(localized: "\(app.mcpClientLabel) wants to modify “\(connection)”"),
+                profileID: profile.id, detail: sql)
             guard outcome.isApproved else {
                 app.mcpAudit.record(tool: "run_query (write)", connection: connection,
                                     detail: sql, outcome: outcome.auditLabel)
@@ -253,9 +244,10 @@ final class MCPBridge: MCPDataSource {
         }
         // Same rule as export_dump: reading is harmless, but writing a file to the
         // user's disk is theirs to allow, and they pick nothing about the path.
+        let profile = try profile(connection)
         let outcome = await app.mcpApprovals.request(
-            title: String(localized: "\(app.mcpClientLabel) wants to export from “\(connection)”"),
-            connection: connection,
+            .export, title: String(localized: "\(app.mcpClientLabel) wants to export from “\(connection)”"),
+            profileID: profile.id,
             detail: String(localized: "Save the result of this query as \(exportFormat.rawValue) in your export folder:") + "\n\n\(sql)")
         guard outcome.isApproved else {
             app.mcpAudit.record(tool: "export_result", connection: connection,
@@ -410,7 +402,7 @@ final class MCPBridge: MCPDataSource {
         let scope = tables.isEmpty ? (schemas.isEmpty ? "the whole database" : schemas.joined(separator: ", "))
                                    : tables.joined(separator: ", ")
         let outcome = await app.mcpApprovals.request(
-            title: String(localized: "\(app.mcpClientLabel) wants to export “\(connection)”"), connection: connection,
+            .export, title: String(localized: "\(app.mcpClientLabel) wants to export “\(connection)”"), profileID: profile.id,
             detail: tables.isEmpty && schemas.isEmpty
                 ? String(localized: "Dump the whole database into your export folder.")
                 : String(localized: "Dump \(scope) into your export folder."))
@@ -442,7 +434,7 @@ final class MCPBridge: MCPDataSource {
             throw MCPToolError("No file at \(filePath).")
         }
         let outcome = await app.mcpApprovals.request(
-            title: String(localized: "\(app.mcpClientLabel) wants to import into “\(connection)”"), connection: connection,
+            .write, title: String(localized: "\(app.mcpClientLabel) wants to import into “\(connection)”"), profileID: profile.id,
             detail: String(localized: "Restore \(filePath). This writes to the database and can overwrite data."))
         guard outcome.isApproved else {
             app.mcpAudit.record(tool: "import_dump", connection: connection,

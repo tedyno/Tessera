@@ -82,9 +82,14 @@ public enum XLSXWriter {
     /// numbers as doubles, so anything that wouldn't survive that is left as a string
     /// rather than silently rounded (big `int8`, high-precision `numeric`).
     static func spreadsheetNumber(_ text: String) -> String? {
-        if let integer = Int(text), abs(integer) <= (1 << 53) { return String(integer) }
-        if let double = Double(text), double.isFinite, String(double) == text { return text }
-        return nil
+        guard let match = text.wholeMatch(of: /-?(\d+)(?:\.(\d+))?(?:[eE][+-]?\d{1,3})?/),
+              let double = Double(text), double.isFinite else { return nil }
+        // `007` from a zero-filled column is not the number 7 to whoever reads it.
+        if match.1.count > 1, match.1.hasPrefix("0") { return nil }
+        if let integer = Int(text) { return integer.magnitude <= 1 << 53 ? text : nil }
+        // A double carries any 15 significant digits unchanged.
+        let digits = (match.1 + (match.2 ?? "")).drop { $0 == "0" }
+        return digits.count <= 15 || String(double) == text ? text : nil
     }
 
     /// Spreadsheet column letters: 0 → A, 25 → Z, 26 → AA.
@@ -108,9 +113,11 @@ public enum XLSXWriter {
             case "<": out += "&lt;"
             case ">": out += "&gt;"
             case "\"": out += "&quot;"
-            case "\n", "\r", "\t": out.unicodeScalars.append(character)
+            case "\n", "\t": out.unicodeScalars.append(character)
+            case "\r": out += "&#13;"   // a bare one is read back as a line feed
             default:
-                if character.value < 0x20 { continue }   // illegal in XML 1.0
+                // Illegal in XML 1.0.
+                if character.value < 0x20 || character.value == 0xFFFE || character.value == 0xFFFF { continue }
                 out.unicodeScalars.append(character)
             }
         }
@@ -146,6 +153,7 @@ public enum XLSXWriter {
     private static func workbookXML(sheetName: String) -> String {
         // Excel rejects these characters in a sheet name, and caps it at 31 chars.
         let cleaned = sheetName.filter { !"[]:*?/\\".contains($0) }
+            .trimmingCharacters(in: CharacterSet(charactersIn: "'"))
         let name = cleaned.isEmpty ? "Results" : String(cleaned.prefix(31))
         return """
             <?xml version="1.0" encoding="UTF-8" standalone="yes"?>

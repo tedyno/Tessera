@@ -112,7 +112,11 @@ final class AppModel {
         }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
                                                object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.saveOpenTabs() }
+            MainActor.assumeIsolated {
+                self?.saveOpenTabs()
+                self?.connections.flushWrites()
+                self?.console.flushWrites()
+            }
         }
         // Keychain housekeeping waits until the app is frontmost: reading the vault
         // prompts on a freshly-signed build, and doing it mid-launch would pop the
@@ -150,6 +154,8 @@ final class AppModel {
             }
             mcpRunning = true
             mcpError = nil
+        } catch is CancellationError {
+            // A newer setting took over.
         } catch {
             mcpRunning = false
             mcpError = String(localized: "Could not listen on port \(String(MCPSettings.port)): \(error.localizedDescription)")

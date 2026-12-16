@@ -6,10 +6,15 @@ import AppKit
 @MainActor
 @Observable
 final class MCPApprovals {
+    /// What a request asks for. Allowing writes for a while covers exports as well,
+    /// never the other way round.
+    enum Kind { case export, write }
+
     struct Request: Identifiable, Equatable {
         let id = UUID()
+        let kind: Kind
+        let profileID: UUID
         let title: String
-        let connection: String
         /// The exact SQL or file involved — shown verbatim so nothing is hidden.
         let detail: String
     }
@@ -22,6 +27,8 @@ final class MCPApprovals {
         /// Another approval was already on screen; this one was never shown.
         case busy
         case timedOut
+        /// The client hung up before anyone answered.
+        case withdrawn
 
         var isApproved: Bool { self == .approved }
 
@@ -32,6 +39,7 @@ final class MCPApprovals {
             case .declined: "declined"
             case .busy: "not shown — another approval was open"
             case .timedOut: "timed out"
+            case .withdrawn: "withdrawn — the client hung up"
             }
         }
 
@@ -41,6 +49,7 @@ final class MCPApprovals {
             case .approved: "Approved."
             case .declined: "The user declined the \(action)."
             case .busy: "Another approval is already on screen — retry the \(action) shortly."
+            case .withdrawn: "The \(action) was withdrawn."
             case .timedOut: "The \(action) prompt timed out without an answer."
             }
         }
@@ -70,32 +79,48 @@ final class MCPApprovals {
     }
 
     /// Per-connection "allow without asking" windows the user granted explicitly.
-    @ObservationIgnored private var autoApproveUntil: [String: Date] = [:]
+    @ObservationIgnored private var autoApproved: [UUID: (kind: Kind, until: Date)] = [:]
 
     /// Seconds before an unanswered prompt is treated as a refusal.
     static let timeout: Duration = .seconds(60)
     /// How long "Allow for a while" suppresses further prompts on that connection.
     static let autoApproveWindow: TimeInterval = 5 * 60
 
-    /// True while `connection` is inside a user-granted auto-approve window.
-    func isAutoApproved(_ connection: String) -> Bool {
-        guard let until = autoApproveUntil[connection] else { return false }
-        if until > Date() { return true }
-        autoApproveUntil[connection] = nil
-        return false
+    private func isAutoApproved(_ kind: Kind, _ profileID: UUID) -> Bool {
+        guard let window = autoApproved[profileID] else { return false }
+        guard window.until > Date() else {
+            autoApproved[profileID] = nil
+            return false
+        }
+        return window.kind == .write || kind == .export
     }
 
     /// Shows the prompt (queuing behind any open one) and waits for the user or a
     /// timeout. Returns immediately when the connection is inside an auto-approve
     /// window the user granted.
-    func request(title: String, connection: String, detail: String) async -> Outcome {
-        if isAutoApproved(connection) { return .approved }
-        let request = Request(title: title, connection: connection, detail: detail)
-        return await withCheckedContinuation { continuation in
-            waiters.append(Waiter(request: request, continuation: continuation))
-            queueVersion &+= 1
-            if waiters.count == 1 { present(request) }
+    func request(_ kind: Kind, title: String, profileID: UUID, detail: String) async -> Outcome {
+        guard !Task.isCancelled else { return .withdrawn }
+        if isAutoApproved(kind, profileID) { return .approved }
+        let request = Request(kind: kind, profileID: profileID, title: title, detail: detail)
+        let outcome = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                waiters.append(Waiter(request: request, continuation: continuation))
+                queueVersion &+= 1
+                if waiters.count == 1 { present(request) }
+            }
+        } onCancel: {
+            Task { @MainActor in self.withdraw(request.id) }
         }
+        // Answered in the moment the client hung up.
+        return Task.isCancelled ? .withdrawn : outcome
+    }
+
+    private func withdraw(_ id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.request.id == id }) else { return }
+        guard index > 0 else { return resolve(.withdrawn) }
+        let waiter = waiters.remove(at: index)
+        queueVersion &+= 1
+        waiter.continuation.resume(returning: .withdrawn)
     }
 
     /// Brings the app forward for the front request and arms its timeout.
@@ -118,14 +143,14 @@ final class MCPApprovals {
 
     /// Approves this request and stops asking for that connection for a few minutes.
     func approveForAWhile() {
-        if let connection = waiters.first?.request.connection {
-            autoApproveUntil[connection] = Date().addingTimeInterval(Self.autoApproveWindow)
+        if let request = waiters.first?.request {
+            autoApproved[request.profileID] = (request.kind, Date().addingTimeInterval(Self.autoApproveWindow))
         }
         resolve(.approved)
     }
 
     /// Cancels every auto-approve window (shown as a way back out in the audit view).
-    func revokeAutoApprovals() { autoApproveUntil.removeAll() }
+    func revokeAutoApprovals() { autoApproved.removeAll() }
 
     private func resolve(_ outcome: Outcome) {
         guard !waiters.isEmpty else { return }   // already answered
@@ -133,7 +158,7 @@ final class MCPApprovals {
         queueVersion &+= 1
         waiter.continuation.resume(returning: outcome)
         // Auto-approve may have been granted meanwhile; drain those without prompting.
-        while let next = waiters.first, isAutoApproved(next.request.connection) {
+        while let next = waiters.first, isAutoApproved(next.request.kind, next.request.profileID) {
             waiters.removeFirst()
             queueVersion &+= 1
             next.continuation.resume(returning: .approved)

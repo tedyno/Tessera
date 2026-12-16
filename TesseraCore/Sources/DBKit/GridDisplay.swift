@@ -34,6 +34,10 @@ public enum GridDisplay {
         }
     }
 
+    private static func exact(_ text: String) -> Decimal? {
+        Decimal(string: text, locale: Locale(identifier: "en_US_POSIX"))
+    }
+
     /// Sorts `base` by `column`. Numeric columns compare as numbers when both cells
     /// parse (falling back to text otherwise); ties break on the original row index,
     /// so the sort is stable. Cells decorate once, so there are no per-comparison
@@ -52,10 +56,19 @@ public enum GridDisplay {
             case (_, nil): return true
             case (let x?, let y?):
                 let ordered: Bool
-                if numeric, let dx = a.number, let dy = b.number {
-                    if dx == dy { return a.row < b.row }
-                    ordered = dx < dy
-                } else {
+                switch (a.number, b.number) {
+                case (let dx?, let dy?):
+                    // Big integers and long decimals can share a double.
+                    if dx == dy || (dx.isNaN && dy.isNaN) {
+                        guard let ex = exact(x), let ey = exact(y), ex != ey else { return a.row < b.row }
+                        ordered = ex < ey
+                    } else {
+                        ordered = dy.isNaN || dx < dy   // NaN last, as Postgres has it
+                    }
+                // Numbers before the rest, or the order would depend on who meets whom.
+                case (_?, nil): ordered = true
+                case (nil, _?): ordered = false
+                case (nil, nil):
                     let comparison = x.localizedStandardCompare(y)
                     if comparison == .orderedSame { return a.row < b.row }
                     ordered = comparison == .orderedAscending

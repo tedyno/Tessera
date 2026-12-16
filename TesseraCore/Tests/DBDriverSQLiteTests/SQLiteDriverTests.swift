@@ -298,4 +298,26 @@ final class SQLiteDriverTests: XCTestCase {
             XCTAssertEqual(SQLiteDriver.isDatabase(atPath: path), expected, content)
         }
     }
+
+    func testGeneratedColumnsAndFullPrecisionReals() async throws {
+        let driver = SQLiteDriver()
+        try await driver.connect(profile: ConnectionProfile(name: "t", kind: .sqlite, host: "", port: 0,
+                                                            database: ":memory:", username: ""),
+                                 secrets: Secrets(), endpoint: NetworkEndpoint(host: "", port: 0))
+        _ = try await driver.execute("""
+            CREATE TABLE g (id INTEGER PRIMARY KEY, a REAL, v REAL AS (a * 2), s REAL AS (a * 3) STORED);
+            INSERT INTO g (a) VALUES (0.1 + 0.2), (1.5), (1e300);
+            """, maxRows: nil)
+        let tree = try await driver.fetchSchema()
+        let columns = try XCTUnwrap(tree.schemas.first?.tables.first).columns
+        XCTAssertEqual(columns.map(\.name), ["id", "a", "v", "s"])
+        XCTAssertEqual(columns.map(\.isAutoIncrement), [true, false, true, true])
+
+        let values = try await driver.execute("SELECT a FROM g ORDER BY id", maxRows: nil).rows.map { $0[0].text }
+        XCTAssertEqual(values[0], "0.30000000000000004")
+        XCTAssertEqual(values[1], "1.5")
+        let found = try await driver.execute("SELECT count(*) FROM g WHERE a = \(values[0]!)", maxRows: nil)
+        XCTAssertEqual(found.rows[0][0].text, "1")
+        await driver.close()
+    }
 }

@@ -1048,7 +1048,7 @@ struct ResultsTableView: NSViewRepresentable {
             // it to the value-editor sheet instead, before any editability guard:
             // on a read-only result the sheet still opens as a viewer. (typeToEdit
             // opts out: typed text replaces the value, so its shape doesn't matter.)
-            if allowSheet, cellString(row: row, col: col)?.contains("\n") == true {
+            if allowSheet, cellString(row: row, col: col)?.contains(where: \.isNewline) == true {
                 openValueEditor(row: row, col: col)
                 return nil
             }
@@ -1612,15 +1612,18 @@ struct ResultsTableView: NSViewRepresentable {
             }
         }
 
+        /// Marks a copied single cell, so that pasting it isn't read as a block.
+        private static let singleCellType = NSPasteboard.PasteboardType("io.github.tedyno.tessera.cell")
+
         /// ⌘V — a single clipboard value fills every selected cell; a multi-cell TSV
         /// block (what ⌘C produces) spreads row-by-row, column-by-column from the
         /// selection's top-left corner, so copy 4 rows → paste 4 rows.
         func pasteIntoSelection() {
             guard tab.isEditable, visibleRowMap == nil, let result = tab.result, !selected.isEmpty,
                   let value = NSPasteboard.general.string(forType: .string) else { return }
-            var matrix = value.components(separatedBy: "\n").map { $0.components(separatedBy: "\t") }
-            if matrix.last == [""] { matrix.removeLast() }   // trailing newline
-            guard !matrix.isEmpty else { return }
+            // One cell copied here is one value, whatever line breaks it holds.
+            let isOneCell = NSPasteboard.general.string(forType: Self.singleCellType) == value
+            let matrix = isOneCell ? [[value]] : GridClipboard.parseTSV(value)
             tab.captureEditSnapshot()
 
             if matrix.count == 1, matrix[0].count == 1 {
@@ -1891,6 +1894,9 @@ struct ResultsTableView: NSViewRepresentable {
                 matrix: matrix, table: table, dialect: dialect) else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
+            if clipboardFormat == .tsv, selected.count == 1 {
+                NSPasteboard.general.setString(text, forType: Self.singleCellType)
+            }
         }
 
         private var result: QueryResult? { tab.result }

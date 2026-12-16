@@ -67,4 +67,30 @@ final class GridClipboardTests: XCTestCase {
                                           table: "t", dialect: PostgresDialect()),
                        #"INSERT INTO t ("order") VALUES ('C:\');"#)
     }
+
+    func testCSVQuotesWindowsLineBreaks() {
+        XCTAssertEqual(ResultExport.escapeCSV("a\r\nb"), "\"a\r\nb\"")
+        XCTAssertEqual(GridClipboard.csvField("a\r\nb"), "\"a\r\nb\"")
+    }
+
+    func testTSVBlockSurvivesTabsBreaksAndQuotes() {
+        let matrix = [["a\tb", "two\nlines", "\"quoted\""], ["win\r\ndows", "plain \"inner\"", ""]]
+        let text = GridClipboard.text(format: .tsv, columns: columns, matrix: matrix,
+                                      table: "t", dialect: PostgresDialect())
+        XCTAssertEqual(text.map(GridClipboard.parseTSV), matrix)
+    }
+
+    func testOneCellIsCopiedVerbatim() {
+        XCTAssertEqual(GridClipboard.text(format: .tsv, columns: columns, matrix: [["a\tb\n\"c\""]],
+                                          table: "t", dialect: PostgresDialect()), "a\tb\n\"c\"")
+    }
+
+    func testParsesForeignTSV() {
+        XCTAssertEqual(GridClipboard.parseTSV("1\t2\r\n3\t4\r\n"), [["1", "2"], ["3", "4"]])
+        XCTAssertEqual(GridClipboard.parseTSV("1\r2"), [["1"], ["2"]])
+        XCTAssertEqual(GridClipboard.parseTSV("5\" pipe\t\"un\"even"), [["5\" pipe", "\"un\"even"]])
+        XCTAssertEqual(GridClipboard.parseTSV("\"open"), [["\"open"]])
+        XCTAssertEqual(GridClipboard.parseTSV("a\n\nb"), [["a"], [""], ["b"]])
+        XCTAssertEqual(GridClipboard.parseTSV(""), [[""]])
+    }
 }

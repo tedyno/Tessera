@@ -77,10 +77,11 @@ public struct QueryHistoryStore: Sendable {
         guard let data = try? Data(contentsOf: fileURL) else { return [] }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode([QueryHistoryEntry].self, from: data)) ?? []
+        if let entries = try? decoder.decode([QueryHistoryEntry].self, from: data) { return entries }
+        StoreBackups.alongside(fileURL).setAside(unreadable: fileURL)
+        return []
     }
 
-    /// Persists the given entries (newest-first, capped to `limit`).
     /// Caps to `limit` and encodes to JSON bytes. Split from `write` so a caller can
     /// encode on its own isolation (reading the entries while it exclusively owns
     /// them) and hand only the flat `Data` to a background task — the entry array

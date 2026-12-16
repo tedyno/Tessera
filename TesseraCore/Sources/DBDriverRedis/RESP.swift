@@ -1,14 +1,16 @@
 import Foundation
+import DBKit
 import NIOCore
 
-/// One RESP2 protocol value. Bulk strings are decoded as UTF-8 (lossy for
-/// binary payloads — Tessera is a display client, not a byte-faithful proxy).
+/// One RESP2 protocol value.
 public enum RESPValue: Sendable, Equatable {
     case simpleString(String)
     case error(String)
     case integer(Int64)
     /// nil = null bulk string ($-1).
     case bulkString(String?)
+    /// A bulk string that isn't UTF-8: a serialized object, a packed number.
+    case binary([UInt8])
     /// nil = null array (*-1).
     case array([RESPValue]?)
 }
@@ -20,9 +22,12 @@ public enum RESPValue: Sendable, Equatable {
 public enum RESPCodec {
     /// Encodes a command (name + arguments) as the client side always sends it.
     public static func encode(command: [String], into buffer: inout ByteBuffer) {
+        encode(command: command.map { Array($0.utf8) }, into: &buffer)
+    }
+
+    public static func encode(command: [[UInt8]], into buffer: inout ByteBuffer) {
         buffer.writeString("*\(command.count)\r\n")
-        for argument in command {
-            let bytes = Array(argument.utf8)
+        for bytes in command {
             buffer.writeString("$\(bytes.count)\r\n")
             buffer.writeBytes(bytes)
             buffer.writeString("\r\n")
@@ -169,7 +174,7 @@ public struct RESPParser: Sendable {
             guard buffer.readInteger(as: UInt8.self) == UInt8(ascii: "\r"),
                   buffer.readInteger(as: UInt8.self) == UInt8(ascii: "\n")
             else { throw RESPCodec.ParseError.invalidLineEnding }
-            return .value(.bulkString(String(decoding: bytes, as: UTF8.self)))
+            return .value(String(validating: bytes, as: UTF8.self).map { .bulkString($0) } ?? .binary(bytes))
         case UInt8(ascii: "*"):
             guard let line = try RESPCodec.readLine(&buffer) else { return nil }
             guard let count = Int(line), count >= -1, count <= RESPCodec.maxArrayCount
@@ -183,6 +188,15 @@ public struct RESPParser: Sendable {
 }
 
 public extension RESPValue {
+    /// The bytes of a bulk string.
+    var bytes: [UInt8]? {
+        switch self {
+        case .bulkString(let text?): Array(text.utf8)
+        case .binary(let bytes): bytes
+        default: nil
+        }
+    }
+
     /// The value as display text: what a cell shows for a scalar reply.
     var displayText: String? {
         switch self {
@@ -190,6 +204,7 @@ public extension RESPValue {
         case .error(let e): return e
         case .integer(let i): return String(i)
         case .bulkString(let s): return s
+        case .binary(let bytes): return RedisCommandLine.escaped(bytes)
         case .array: return nil
         }
     }

@@ -98,4 +98,137 @@ final class MCPHTTPServerTests: XCTestCase {
         XCTAssertEqual(response.statusCode, 401)
         XCTAssertFalse(handled.didRun)
     }
+
+    /// Switching the server off, or changing the token, has to reach clients that are
+    /// already connected.
+    func testStoppingClosesOpenConnections() async throws {
+        let client = try RawClient(port: port)
+        XCTAssertTrue(client.request(token: token).contains("200"))
+        XCTAssertTrue(client.request(token: token).contains("200"), "kept alive")
+        await server.stop()
+        XCTAssertEqual(client.request(token: token), "")
+    }
+
+    func testSameSettingsDoNotRestart() async throws {
+        let server = MCPHTTPServer()
+        try await server.start(port: 0, token: token) { _ in Data("{}".utf8) }
+        let client = try RawClient(port: await server.port)
+        XCTAssertTrue(client.request(token: token).contains("200"))
+        try await server.start(port: 0, token: token) { _ in Data("{}".utf8) }
+        XCTAssertTrue(client.request(token: token).contains("200"))
+        try await server.start(port: 0, token: "new") { _ in Data("{}".utf8) }
+        XCTAssertEqual(client.request(token: token), "")
+        await server.stop()
+    }
+
+    func testAStopDuringStartWins() async throws {
+        for _ in 0..<50 {
+            let server = MCPHTTPServer()
+            let start = Task { try await server.start(port: 0, token: "t") { _ in nil } }
+            await Task.yield()
+            await server.stop()
+            let outcome = await start.result
+            // Either the start came second and runs, or it was overtaken and says so.
+            let isRunning = await server.isRunning
+            if case .failure(let error) = outcome {
+                XCTAssertTrue(error is CancellationError)
+                XCTAssertFalse(isRunning)
+            }
+            await server.stop()
+        }
+    }
+
+    func testRequestsSentAheadAreAnsweredInOrder() async throws {
+        let counter = Counter()
+        let server = MCPHTTPServer()
+        try await server.start(port: 0, token: token) { _ in
+            let number = counter.next()
+            try? await Task.sleep(for: .milliseconds(number == 1 ? 80 : 1))
+            return Data("<\(number)>".utf8)
+        }
+        let client = try RawClient(port: await server.port)
+        client.send(token: token)
+        client.send(token: token)
+        var answers = client.request(token: token)
+        while !answers.contains("<3>") {
+            let more = client.receive()
+            if more.isEmpty { break }
+            answers += more
+        }
+        let order = ["<1>", "<2>", "<3>"].compactMap { answers.range(of: $0)?.lowerBound }
+        XCTAssertEqual(order.count, 3, answers)
+        XCTAssertEqual(order, order.sorted())
+        await server.stop()
+    }
+
+    private final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+        func next() -> Int { lock.withLock { value += 1; return value } }
+    }
+
+    func testHangingUpCancelsTheRequest() async throws {
+        let cancelled = expectation(description: "cancelled")
+        let begun = expectation(description: "begun")
+        let server = MCPHTTPServer()
+        try await server.start(port: 0, token: token) { _ in
+            begun.fulfill()
+            do { try await Task.sleep(for: .seconds(30)) } catch { cancelled.fulfill() }
+            return nil
+        }
+        let client = try RawClient(port: await server.port)
+        client.send(token: token)
+        await fulfillment(of: [begun], timeout: 5)
+        client.close()
+        await fulfillment(of: [cancelled], timeout: 5)
+        await server.stop()
+    }
+}
+
+/// One socket used for several requests, which `URLSession` would not promise.
+private final class RawClient {
+    private let socket: Int32
+    private var isOpen = true
+
+    init(port: Int) throws {
+        socket = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        var on: Int32 = 1
+        setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = in_port_t(UInt16(port).bigEndian)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let result = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(socket, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard result == 0 else { throw POSIXError(.ECONNREFUSED) }
+    }
+
+    deinit { close() }
+
+    func close() {
+        if isOpen { Darwin.close(socket) }
+        isOpen = false
+    }
+
+    func send(token: String) {
+        let request = "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer \(token)\r\nContent-Length: 2\r\n\r\n{}"
+        _ = request.withCString { Darwin.send(socket, $0, strlen($0), 0) }
+    }
+
+    /// The reply, empty when the server hung up.
+    func request(token: String) -> String {
+        send(token: token)
+        return receive()
+    }
+
+    func receive() -> String {
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let count = recv(socket, &buffer, buffer.count, 0)
+        return count > 0 ? String(decoding: buffer[..<count], as: UTF8.self) : ""
+    }
 }

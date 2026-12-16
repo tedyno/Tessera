@@ -34,6 +34,22 @@ final class XLSXWriterTests: XCTestCase {
         XCTAssertEqual(XLSXWriter.spreadsheetNumber("272.5"), "272.5")
         XCTAssertNil(XLSXWriter.spreadsheetNumber("9007199254740993"))   // > 2^53
         XCTAssertNil(XLSXWriter.spreadsheetNumber("abc"))
+        XCTAssertNil(XLSXWriter.spreadsheetNumber(String(Int.min)))      // used to trap
+        XCTAssertNil(XLSXWriter.spreadsheetNumber("007"))
+        XCTAssertNil(XLSXWriter.spreadsheetNumber("NaN"))
+        XCTAssertNil(XLSXWriter.spreadsheetNumber("0.12345678901234567891"))
+    }
+
+    /// `numeric(10,2)` always prints both decimals; as text the column can't be summed.
+    func testPaddedDecimalsAreNumbers() {
+        XCTAssertEqual(XLSXWriter.spreadsheetNumber("10.50"), "10.50")
+        XCTAssertEqual(XLSXWriter.spreadsheetNumber("-1200.00"), "-1200.00")
+        XCTAssertEqual(XLSXWriter.spreadsheetNumber("0.10"), "0.10")
+        XCTAssertEqual(XLSXWriter.spreadsheetNumber("1e+20"), "1e+20")
+    }
+
+    func testCarriageReturnAndNoncharactersSurviveXML() {
+        XCTAssertEqual(XLSXWriter.escape("a\r\nb\u{FFFF}"), "a&#13;\nb")
     }
 
     // MARK: Archive

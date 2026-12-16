@@ -25,6 +25,53 @@ final class RedisDriverTests: XCTestCase {
         return driver
     }
 
+    func testBinaryKeysCanBeListedReadAndDeleted() async throws {
+        let driver = try await makeDriverOrSkip()
+        let key = #""tessera:bin:\xac\xed\x00\x05\n""#
+        _ = try await driver.execute("SET \(key) \"\\xff\\x01v\"", maxRows: nil)
+        let page = try await driver.scanPage(matching: "tessera:bin:*", cursor: "0", target: 100)
+        XCTAssertEqual(page.keys.map(\.key), [key])
+        XCTAssertEqual(page.keys.first?.preview, #"\xff\x01v"#)
+        let value = try await driver.execute(RedisCommandLine.readCommand(key: key, type: "string"), maxRows: nil)
+        XCTAssertEqual(value.rows, [[Cell(#"\xff\x01v"#)]])
+        let deleted = try await driver.deleteKeys([key])
+        XCTAssertEqual(deleted, 1)
+        await driver.close()
+    }
+
+    func testPreviewCutInsideACharacterStaysText() {
+        let bytes = Array("ahoj č".utf8).dropLast()
+        XCTAssertEqual(RedisDriver.previewText(Array(bytes), truncated: true), "ahoj ")
+        XCTAssertEqual(RedisDriver.previewText(Array(bytes), truncated: false), #"ahoj \xc4"#)
+    }
+
+    func testAbortedExecEndsTheTransaction() async throws {
+        let driver = try await makeDriverOrSkip()
+        _ = try await driver.execute("MULTI", maxRows: nil)
+        _ = try? await driver.execute("NOSUCHCOMMAND", maxRows: nil)
+        do {
+            _ = try await driver.execute("EXEC", maxRows: nil)
+            XCTFail("EXECABORT expected")
+        } catch {}
+        let state = await driver.transactionState()
+        XCTAssertEqual(state, .none)
+        await driver.close()
+    }
+
+    /// Either would leave every later command waiting, or misread.
+    func testCommandsThatChangeRepliesAreRefused() async throws {
+        let driver = try await makeDriverOrSkip()
+        for command in ["CLIENT REPLY OFF", "client reply skip", "HELLO 3"] {
+            do {
+                _ = try await driver.execute(command, maxRows: nil)
+                XCTFail("\(command) must be refused")
+            } catch DatabaseError.unsupported {}
+        }
+        let pong = try await driver.execute("PING", maxRows: nil)
+        XCTAssertEqual(pong.rows, [[Cell("PONG")]])
+        await driver.close()
+    }
+
     func testPingSetGetDelete() async throws {
         let driver = try await makeDriverOrSkip()
         defer { Task { await driver.close() } }

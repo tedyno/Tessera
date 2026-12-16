@@ -413,6 +413,18 @@ final class PostgresSessionTests: XCTestCase {
         _ = try await driver.execute("DROP ROLE session_reader")
     }
 
+    func testGeneratedColumnsAreLeftToTheServer() async throws {
+        let driver = driver!
+        _ = try await driver.execute("DROP TABLE IF EXISTS session_test.generated_probe", maxRows: nil)
+        _ = try await driver.execute("""
+            CREATE TABLE session_test.generated_probe (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, a int,
+                                          made timestamptz DEFAULT now(), s int GENERATED ALWAYS AS (a * 3) STORED)
+            """, maxRows: nil)
+        let table = try await schemaTables()["generated_probe"]
+        XCTAssertEqual(table?.columns.map(\.isAutoIncrement), [true, false, false, true])
+        _ = try await driver.execute("DROP TABLE session_test.generated_probe", maxRows: nil)
+    }
+
     private func schemaTables() async throws -> [String: SchemaTable] {
         let tree = try await driver.fetchSchema()
         let tables = tree.schemas.first { $0.name == "session_test" }?.tables ?? []

@@ -41,7 +41,8 @@ public indirect enum JSONValue: Codable, Equatable, Sendable {
     // Convenience accessors for reading tool arguments.
     public var stringValue: String? { if case .string(let s) = self { return s }; return nil }
     public var intValue: Int? {
-        if case .number(let n) = self { return Int(n) }
+        // `Int(_:)` traps on what doesn't fit, and the number comes from outside.
+        if case .number(let n) = self { return Int(exactly: n.rounded(.towardZero)) }
         if case .string(let s) = self { return Int(s) }
         return nil
     }
@@ -114,7 +115,7 @@ public struct JSONRPCErrorBody: Codable, Equatable, Sendable {
     public static func internalError(_ message: String) -> Self { .init(code: -32603, message: message) }
 }
 
-public struct JSONRPCResponse: Codable, Sendable {
+public struct JSONRPCResponse: Encodable, Sendable {
     public let jsonrpc: String
     public let id: JSONRPCID?
     public let result: JSONValue?
@@ -132,5 +133,16 @@ public struct JSONRPCResponse: Codable, Sendable {
         self.id = id
         self.result = nil
         self.error = error
+    }
+
+    private enum CodingKeys: CodingKey { case jsonrpc, id, result, error }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(jsonrpc, forKey: .jsonrpc)
+        // Required even when the request was too broken to have one: then it is null.
+        try container.encode(id, forKey: .id)
+        try container.encodeIfPresent(result, forKey: .result)
+        try container.encodeIfPresent(error, forKey: .error)
     }
 }

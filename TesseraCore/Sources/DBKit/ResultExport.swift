@@ -117,7 +117,8 @@ public enum ResultExport {
     }
 
     static func escapeCSV(_ field: String) -> String {
-        guard field.contains(",") || field.contains("\"") || field.contains("\n") || field.contains("\r")
+        // By byte: `\r\n` is one `Character`, equal to neither `\r` nor `\n`.
+        guard field.utf8.contains(where: { $0 == 0x2C || $0 == 0x22 || $0 == 0x0A || $0 == 0x0D })
         else { return field }
         return "\"" + field.replacingOccurrences(of: "\"", with: "\"\"") + "\""
     }

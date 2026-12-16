@@ -473,6 +473,11 @@ public actor PostgresDriver: DatabaseDriver {
             SELECT attrelid::bigint, attnum::int FROM pg_catalog.pg_attribute
             WHERE attidentity <> '' AND NOT attisdropped
             """, maxRows: nil)
+        // Postgres 12 and later.
+        let generated = try? await execute("""
+            SELECT attrelid::bigint, attnum::int FROM pg_catalog.pg_attribute
+            WHERE attgenerated <> '' AND NOT attisdropped
+            """, maxRows: nil)
         let constraints = try await execute("""
             SELECT conrelid::bigint, contype::text, conkey::int[]::text, confrelid::bigint, confkey::int[]::text
             FROM pg_catalog.pg_constraint WHERE contype IN ('p', 'f') AND conrelid <> 0
@@ -492,7 +497,7 @@ public actor PostgresDriver: DatabaseDriver {
         for row in attributes.rows {
             columnNames[ColumnKey(table: oid(row[0]), number: number(row[1]))] = row[2].text
         }
-        let identityColumns = Set((identities?.rows ?? []).map {
+        let suppliedColumns = Set(((identities?.rows ?? []) + (generated?.rows ?? [])).map {
             ColumnKey(table: oid($0[0]), number: number($0[1]))
         })
 
@@ -526,7 +531,7 @@ public actor PostgresDriver: DatabaseDriver {
                 isPrimaryKey: primaryKeys.contains(key),
                 isForeignKey: foreignKeys.contains(key),
                 isNullable: row[4].text == "false",
-                isAutoIncrement: (row[5].text ?? "").hasPrefix("nextval(") || identityColumns.contains(key),
+                isAutoIncrement: (row[5].text ?? "").hasPrefix("nextval(") || suppliedColumns.contains(key),
                 references: references[key]))
         }
 

@@ -39,6 +39,29 @@ final class SnapshotWriterTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), "first")
     }
 
+    func testFlushWritesTheNewestSnapshotBeforeReturning() throws {
+        for round in 0..<50 {
+            let writer = writer()
+            for i in 0..<5 { writer.submit(Data("\(round)-\(i)".utf8)) }
+            writer.flush()
+            XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), "\(round)-4")
+        }
+    }
+
+    func testUnreadableSavedQueriesAreKept() throws {
+        let store = SavedQueryStore(fileURL: fileURL)
+        try Data("{ truncated".utf8).write(to: fileURL)
+        XCTAssertEqual(store.load(), [])
+        XCTAssertEqual(store.load(), [])
+        store.save([SavedQuery(title: "new", sql: "SELECT 1", createdAt: Date(timeIntervalSince1970: 0))])
+        let backups = directory.appendingPathComponent("backups")
+        let kept = try FileManager.default.contentsOfDirectory(atPath: backups.path)
+            .filter { $0.contains(".unreadable-") }
+        XCTAssertEqual(kept.count, 1)
+        XCTAssertEqual(try String(contentsOf: backups.appendingPathComponent(kept[0]), encoding: .utf8), "{ truncated")
+        XCTAssertEqual(store.load().map(\.title), ["new"])
+    }
+
     /// The regression this guards: a delete issued next to the writer could run
     /// before a snapshot that was still in flight, and that write would then bring
     /// the file back for a connection the user had just removed.

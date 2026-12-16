@@ -177,11 +177,22 @@ public actor RedisDriver: DatabaseDriver, KeyValueDriver {
         "BZPOPMIN", "BZPOPMAX", "BZMPOP", "WAIT", "WAITAOF",
     ]
 
+    /// What the console can't run because replies would stop arriving, or arrive in a
+    /// form this client doesn't read.
+    private static func changesReplies(_ command: [String]) -> Bool {
+        let words = command.prefix(2).map { $0.uppercased() }
+        return words == ["CLIENT", "REPLY"] || (words.first == "HELLO" && words.count == 2 && words[1] != "2")
+    }
+
     private static func checkSupported(_ command: [String]) throws {
         let name = command[0].uppercased()
         if unsupportedCommands.contains(name) {
             throw DatabaseError.unsupported(
                 "\(name) needs a dedicated connection and is not supported here.")
+        }
+        if changesReplies(command) {
+            throw DatabaseError.unsupported(
+                "\(name) \(command[1].uppercased()) changes how the server replies and is not supported here.")
         }
         // XREAD/XREADGROUP are fine unless they BLOCK.
         if name == "XREAD" || name == "XREADGROUP",
@@ -193,11 +204,12 @@ public actor RedisDriver: DatabaseDriver, KeyValueDriver {
 
     /// Executes one redis-cli style command line typed in the console.
     public func execute(_ sql: String, maxRows: Int?) async throws -> QueryResult {
-        let tokens = RedisCommandLine.tokenize(sql)
-        guard let command = tokens, !command.isEmpty else {
+        let tokens = RedisCommandLine.tokenizeBytes(sql)
+        guard let arguments = tokens, !arguments.isEmpty else {
             throw DatabaseError.queryFailed(
                 tokens == nil ? "Unbalanced quote in the command" : "Empty command")
         }
+        let command = arguments.map { String(decoding: $0, as: UTF8.self) }
         try Self.checkSupported(command)
         if readOnly, !MCPSQLPolicy.isReadOnly(sql, engine: .redis) {
             throw DatabaseError.unsupported("\(command[0].uppercased()) writes, and this session only reads.")
@@ -207,13 +219,15 @@ public actor RedisDriver: DatabaseDriver, KeyValueDriver {
         try await ensureConnected()
         let clock = ContinuousClock()
         let start = clock.now
-        let reply = try await send(command)
+        let reply = try await send(arguments)
+        let name = command[0].uppercased()
+        // EXECABORT and "without MULTI" end the queueing just as a success does.
+        if name == "EXEC" || name == "DISCARD" { isQueueing = false }
         if case .error(let message) = reply {
             throw DatabaseError.queryFailed(message)
         }
-        switch command[0].uppercased() {
+        switch name {
         case "MULTI": isQueueing = true
-        case "EXEC", "DISCARD": isQueueing = false
         case "SELECT", "WATCH", "AUTH": hasSettings = true
         case "RESET": (isQueueing, hasSettings) = (false, false)
         default: break
@@ -230,11 +244,14 @@ public actor RedisDriver: DatabaseDriver, KeyValueDriver {
     public func executeTransaction(_ steps: [TransactionStep]) async throws -> [Int?] {
         // MULTI/EXEC: queue every command, then run atomically — mirrors the
         // SQL drivers' BEGIN…COMMIT contract.
-        let commands = try steps.map { step -> [String] in
-            guard let command = RedisCommandLine.tokenize(step.sql), !command.isEmpty else {
+        guard !readOnly || steps.allSatisfy({ MCPSQLPolicy.isReadOnly($0.sql, engine: .redis) }) else {
+            throw DatabaseError.unsupported("The transaction writes, and this session only reads.")
+        }
+        let commands = try steps.map { step -> [[UInt8]] in
+            guard let command = RedisCommandLine.tokenizeBytes(step.sql), !command.isEmpty else {
                 throw DatabaseError.queryFailed("Unbalanced quote in the command")
             }
-            try Self.checkSupported(command)
+            try Self.checkSupported(command.map { String(decoding: $0, as: UTF8.self) })
             return command
         }
         guard !commands.isEmpty else { return [] }
@@ -289,17 +306,18 @@ public actor RedisDriver: DatabaseDriver, KeyValueDriver {
         try await ensureConnected()
         let reply = try await send(["SCAN", cursor, "MATCH", pattern.isEmpty ? "*" : pattern,
                                     "COUNT", String(count)])
+        try check(reply)
         guard case .array(let parts?) = reply, parts.count == 2,
               let nextCursor = parts[0].displayText,
               case .array(let keyValues?) = parts[1] else {
             throw DatabaseError.queryFailed("Unexpected SCAN reply")
         }
-        let names = keyValues.compactMap(\.displayText)
+        let names = keyValues.compactMap(\.bytes)
         // Pipeline TYPE + TTL for the whole page — one round trip.
-        var batch: [[String]] = []
+        var batch: [[[UInt8]]] = []
         for name in names {
-            batch.append(["TYPE", name])
-            batch.append(["TTL", name])
+            batch.append([Array("TYPE".utf8), name])
+            batch.append([Array("TTL".utf8), name])
         }
         let replies = try await sendPipeline(batch)
         var keys: [RedisKeyInfo] = []
@@ -310,7 +328,7 @@ public actor RedisDriver: DatabaseDriver, KeyValueDriver {
             if case .integer(let seconds) = replies[index * 2 + 1], seconds >= 0 {
                 ttl = Int(seconds)
             }
-            keys.append(RedisKeyInfo(key: name, type: type, ttlSeconds: ttl))
+            keys.append(RedisKeyInfo(key: RedisCommandLine.keyName(name), type: type, ttlSeconds: ttl))
         }
         try await addGlimpses(to: &keys)
         return (nextCursor, keys)
@@ -322,20 +340,23 @@ public actor RedisDriver: DatabaseDriver, KeyValueDriver {
     /// Second pipeline over a SCAN page (types now known): element counts for
     /// collections, byte length + first bytes for strings.
     private func addGlimpses(to keys: inout [RedisKeyInfo]) async throws {
-        var batch: [[String]] = []
+        var batch: [[[UInt8]]] = []
+        func ask(_ command: String, _ key: String, _ arguments: String...) {
+            batch.append([Array(command.utf8), RedisCommandLine.keyBytes(key)] + arguments.map { Array($0.utf8) })
+        }
         // Which reply indices belong to which key, since kinds differ in arity.
         var slots: [(key: Int, replies: Range<Int>)] = []
         for (index, info) in keys.enumerated() {
             let start = batch.count
             switch info.type.lowercased() {
             case "string":
-                batch.append(["STRLEN", info.key])
-                batch.append(["GETRANGE", info.key, "0", String(Self.previewBytes - 1)])
-            case "hash": batch.append(["HLEN", info.key])
-            case "list": batch.append(["LLEN", info.key])
-            case "set": batch.append(["SCARD", info.key])
-            case "zset": batch.append(["ZCARD", info.key])
-            case "stream": batch.append(["XLEN", info.key])
+                ask("STRLEN", info.key)
+                ask("GETRANGE", info.key, "0", String(Self.previewBytes - 1))
+            case "hash": ask("HLEN", info.key)
+            case "list": ask("LLEN", info.key)
+            case "set": ask("SCARD", info.key)
+            case "zset": ask("ZCARD", info.key)
+            case "stream": ask("XLEN", info.key)
             default: continue
             }
             slots.append((index, start..<batch.count))
@@ -346,11 +367,20 @@ public actor RedisDriver: DatabaseDriver, KeyValueDriver {
             let first = replies[slot.replies.lowerBound]
             if case .integer(let count) = first { keys[slot.key].size = Int(count) }
             if slot.replies.count == 2,
-               case .bulkString(let text?) = replies[slot.replies.lowerBound + 1] {
+               let bytes = replies[slot.replies.lowerBound + 1].bytes {
                 let truncated = (keys[slot.key].size ?? 0) > Self.previewBytes
+                let text = Self.previewText(bytes, truncated: truncated)
                 keys[slot.key].preview = truncated ? text + "…" : text
             }
         }
+    }
+
+    /// The cut may fall inside a character; that alone doesn't make a text binary.
+    static func previewText(_ bytes: [UInt8], truncated: Bool) -> String {
+        for dropped in 0...(truncated ? min(3, bytes.count) : 0) {
+            if let text = String(validating: bytes.dropLast(dropped), as: UTF8.self) { return text }
+        }
+        return RedisCommandLine.escaped(bytes)
     }
 
     public func deleteKeys(_ keys: [String]) async throws -> Int {
@@ -358,7 +388,7 @@ public actor RedisDriver: DatabaseDriver, KeyValueDriver {
         await lock()
         defer { unlock() }
         try await ensureConnected()
-        let reply = try await send(["DEL"] + keys)
+        let reply = try await send([Array("DEL".utf8)] + keys.map(RedisCommandLine.keyBytes))
         guard case .integer(let count) = reply else {
             if case .error(let message) = reply { throw DatabaseError.queryFailed(message) }
             throw DatabaseError.queryFailed("Unexpected DEL reply")
@@ -376,11 +406,15 @@ public actor RedisDriver: DatabaseDriver, KeyValueDriver {
     }
 
     private func send(_ command: [String]) async throws -> RESPValue {
+        try await send(command.map { Array($0.utf8) })
+    }
+
+    private func send(_ command: [[UInt8]]) async throws -> RESPValue {
         try await sendPipeline([command]).first ?? .bulkString(nil)
     }
 
     /// Writes all commands at once and awaits their replies in order.
-    private func sendPipeline(_ commands: [[String]]) async throws -> [RESPValue] {
+    private func sendPipeline(_ commands: [[[UInt8]]]) async throws -> [RESPValue] {
         guard let channel, let handler else { throw DatabaseError.notConnected }
         guard !commands.isEmpty else { return [] }
         var buffer = channel.allocator.buffer(capacity: 256)
