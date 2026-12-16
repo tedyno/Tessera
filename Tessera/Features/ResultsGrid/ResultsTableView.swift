@@ -2300,15 +2300,29 @@ struct ResultsTableView: NSViewRepresentable {
             return field
         }
 
+        /// Esc in a text field aborts the edit without `controlTextDidEndEditing`, which
+        /// would leave the session open: the grid stops reloading and a typed-over
+        /// selection keeps its preview. So the session is ended here.
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            guard selector == #selector(NSResponder.cancelOperation(_:)), control is GridTextField,
+                  isEditingActive else { return false }
+            control.abortEditing()
+            endEditing(control, movement: NSTextMovement.cancel.rawValue)
+            return true
+        }
+
         func controlTextDidEndEditing(_ notification: Notification) {
+            endEditing(notification.object, movement: notification.userInfo?["NSTextMovement"] as? Int ?? 0)
+        }
+
+        private func endEditing(_ control: Any?, movement: Int) {
             // Keyboard commits dismiss the date popover: Return/Tab keep the
             // previewed value, Esc discards it. A click INTO the popover also
             // ends the session (movement 0) but must leave it open — the
             // picker keeps previewing.
-            let endMovement = notification.userInfo?["NSTextMovement"] as? Int ?? 0
-            if endMovement == NSTextMovement.cancel.rawValue {
+            if movement == NSTextMovement.cancel.rawValue {
                 closeDatePopover(commit: false)
-            } else if endMovement != 0 {
+            } else if movement != 0 {
                 closeDatePopover(commit: true)
             }
             // Reset the session flags before any early exit — a stuck
@@ -2317,7 +2331,7 @@ struct ResultsTableView: NSViewRepresentable {
             // replacing the result under the preview would retarget the edit.
             isEditingActive = false
             tab.isEditingCell = datePopover != nil
-            guard let field = notification.object as? GridTextField,
+            guard let field = control as? GridTextField,
                   let result, field.rowIndex >= 0, field.columnIndex < result.columns.count else {
                 bulkEditTargets = nil
                 return
@@ -2325,7 +2339,6 @@ struct ResultsTableView: NSViewRepresentable {
             let row = field.rowIndex
             let columnName = result.columns[field.columnIndex].name
             let newValue = field.stringValue
-            let movement = notification.userInfo?["NSTextMovement"] as? Int ?? 0
             // Back to a plain label until the next explicit edit — an editable field
             // left behind would swallow the grid's own click handling.
             field.isEditable = false
@@ -2357,6 +2370,11 @@ struct ResultsTableView: NSViewRepresentable {
                 selected = targets.union([editedCell])
                 reload(rows: old.union(selectionRows))
                 DispatchQueue.main.async { [weak self] in self?.updateInspector() }
+                return
+            }
+
+            if movement == NSTextMovement.cancel.rawValue {
+                DispatchQueue.main.async { [weak self] in self?.reload(rows: IndexSet(integer: row)) }
                 return
             }
 
