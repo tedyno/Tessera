@@ -197,9 +197,14 @@ final class PlanParserTests: XCTestCase {
         {"query_block": {"select_id": 1, "r_total_time_ms": 2.0, "filesort": {"temporary_table": {
             "table": {"table_name": "a", "access_type": "ALL", "rows": 900, "r_rows": 900, "r_total_time_ms": 0.5},
             "block-nl-join": {"table": {"table_name": "c", "access_type": "ALL", "rows": 5}},
-            "table": {"table_name": "b", "access_type": "eq_ref", "key": "PRIMARY", "rows": 1}}}}}
+            "table": {"table_name": "b", "access_type": "eq_ref", "key": "PRIMARY", "rows": 1,
+                      "r_loops": 900, "r_rows": 0.5}}}}}
         """), format: .json, engine: .mariadb))
         XCTAssertEqual(plan.root.children.map(\.label), ["a (ALL)", "c (ALL)", "b (eq_ref)"])
+        // Summed over the passes, as for the other servers; 0.5 against 1 is no misestimate.
+        XCTAssertEqual(plan.root.children[2].actualRows, 450)
+        XCTAssertEqual(plan.root.children[2].loops, 900)
+        XCTAssertTrue(plan.root.children[2].warnings.isEmpty)
     }
 
     func testMariaDB11TimesAndCosts() throws {

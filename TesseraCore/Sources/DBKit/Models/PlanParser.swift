@@ -185,7 +185,7 @@ public enum PlanParser {
 
     private static let mysqlConsumedKeys: Set<String> = [
         "table_name", "access_type", "key", "rows_examined_per_scan", "rows",
-        "r_rows", "r_total_time_ms", "cost_info", "cost", "attached_condition",
+        "r_rows", "r_loops", "r_total_time_ms", "cost_info", "cost", "attached_condition",
         "used_columns", "possible_keys", "key_length", "used_key_parts", "ref",
     ]
 
@@ -193,7 +193,9 @@ public enum PlanParser {
         let name = table["table_name"]?.string ?? "?"
         let access = table["access_type"]?.string
         let estimated = table["rows_examined_per_scan"]?.double ?? table["rows"]?.double
-        let actual = table["r_rows"]?.double
+        // MariaDB averages the rows over its passes, but sums the time.
+        let loops = table["r_loops"]?.double
+        let actual = multiplied(table["r_rows"]?.double, by: loops)
 
         var warnings: [PlanWarning] = []
         if access == "ALL", (actual ?? estimated ?? 0) >= 10_000 {
@@ -212,6 +214,7 @@ public enum PlanParser {
             actualRows: actual,
             estimatedCost: costInfo(table),
             actualTotalTimeMS: table["r_total_time_ms"]?.double ?? mariaDBTableTime(table),
+            loops: loops,
             warnings: warnings,
             extra: extra,
             // Nested containers can live inside the table (materialized subqueries).
