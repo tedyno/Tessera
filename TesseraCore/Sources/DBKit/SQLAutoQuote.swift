@@ -7,8 +7,12 @@ import Foundation
 /// Deliberately conservative: a value is only touched when the left side resolves
 /// to a known non-numeric column and the bare text could not mean anything else —
 /// not a column/table/alias, keyword, number, parameter, function call, or an
-/// existing literal. Every input it rewrites would otherwise have been an error,
-/// so the meaning of already-valid SQL never changes.
+/// existing literal.
+///
+/// A full statement gets stricter rules than a filter: writes always run as typed,
+/// a query is only rewritten when every table in it is known (`SQLTableSources`),
+/// and a value that could be an expression is left alone. Digit-led values such as
+/// `2026-01-01` are read as text, not arithmetic.
 public enum SQLAutoQuote {
 
     /// What identifiers mean in the statement being quoted.
@@ -17,10 +21,14 @@ public enum SQLAutoQuote {
         public var columnTypes: [String: String]
         /// Every name (column, table, alias) a bare word could legitimately be.
         public var identifiers: Set<String>
+        /// A full statement rather than a filter: only quote what can't be SQL.
+        public var isStatement: Bool
 
-        public init(columnTypes: [String: String], identifiers: Set<String>) {
+        public init(columnTypes: [String: String], identifiers: Set<String>,
+                    isStatement: Bool = false) {
             self.columnTypes = columnTypes
             self.identifiers = identifiers
+            self.isStatement = isStatement
         }
 
         /// Scope of a single-table WHERE fragment (the data view's filter bar).
@@ -37,8 +45,7 @@ public enum SQLAutoQuote {
     }
 
     /// `sql` with bare compared values quoted. Works on a WHERE fragment and on a
-    /// full statement alike — the strict candidate rules keep every other clause
-    /// position (SELECT list, ON, SET, …) safe without clause parsing.
+    /// full statement alike; `scope` decides how strict the candidate rules are.
     public static func quoted(_ sql: String, scope: Scope) -> String {
         guard !scope.columnTypes.isEmpty else { return sql }
         let masked = SQLText.maskLiteralsAndComments(sql)
@@ -119,8 +126,36 @@ public enum SQLAutoQuote {
         "CURRENT_TIMESTAMP", "LOCALTIME", "LOCALTIMESTAMP",
     ]
 
-    private static func isIdentifierChar(_ c: Character) -> Bool {
+    /// Parameterless functions and system columns that read like plain words. Only
+    /// reserved in statements; a filter keeps treating `role = user` as text.
+    private static let statementKeywords: Set<String> = [
+        "CURRENT_USER", "SESSION_USER", "SYSTEM_USER", "USER", "CURRENT_ROLE",
+        "CURRENT_SCHEMA", "CURRENT_CATALOG", "UTC_DATE", "UTC_TIME", "UTC_TIMESTAMP",
+        "ROWID", "_ROWID_", "OID", "CTID",
+    ]
+
+    static func isIdentifierChar(_ c: Character) -> Bool {
         c.isLetter || c.isNumber || c == "_" || c == "$"
+    }
+
+    /// Whether a statement's value may be an expression the server understands.
+    private static func mayBeExpression(_ value: String, scope: Scope) -> Bool {
+        // Any quoted identifier except a lone `"John"`, which is judged by its name.
+        if value.contains("`") { return true }
+        if value.contains("\"") {
+            let isLoneIdentifier = value.count >= 2 && value.hasPrefix("\"") && value.hasSuffix("\"")
+                && !value.dropFirst().dropLast().contains("\"")
+            return !isLoneIdentifier
+        }
+        // `excluded.name`, `v.name::text`, `app.full_name(id)`; hex literals.
+        if value.range(of: #"^[\p{L}_][\w$]*\s*\.\s*[\p{L}_]"#, options: .regularExpression) != nil
+            || value.range(of: #"^0[xX][0-9A-Fa-f]+$"#, options: .regularExpression) != nil {
+            return true
+        }
+        let words = value.split(whereSeparator: { !isIdentifierChar($0) })
+        if let first = words.first, statementKeywords.contains(first.uppercased()) { return true }
+        // `first || last`, `id::text`, `5 * qty` — a known name makes it an expression.
+        return words.contains { scope.identifiers.contains($0.lowercased()) }
     }
 
     /// The value span starting at `from` (after the operator): first non-space
@@ -169,6 +204,7 @@ public enum SQLAutoQuote {
         if value.range(of: #"^[0-9]+(\.[0-9]+)?$"#, options: .regularExpression) != nil {
             return nil                                                 // plain number
         }
+        if scope.isStatement, mayBeExpression(value, scope: scope) { return nil }
         let firstWord = value.prefix(while: { isIdentifierChar($0) })
         if valueKeywords.contains(firstWord.uppercased()) { return nil }
         if value.range(of: #"^[A-Za-z_][\w$]*\s*\("#, options: .regularExpression) != nil {

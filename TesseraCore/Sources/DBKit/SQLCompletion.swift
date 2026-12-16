@@ -172,20 +172,28 @@ public struct SQLCompletionEngine {
     /// The identifier scope of a statement for `SQLAutoQuote`: column types across
     /// the tables the statement references (first match wins on name clashes), and
     /// every name — column, table, alias — a bare word could legitimately mean.
+    /// Empty, so nothing gets quoted, for writes and when any source is unknown.
     public func statementScope(_ text: String) -> SQLAutoQuote.Scope {
-        let context = statementContext(text, extra: cteTables(text))
+        let empty = SQLAutoQuote.Scope(columnTypes: [:], identifiers: [], isStatement: true)
+        guard let sources = SQLTableSources.tables(in: text) else { return empty }
         var types: [String: String] = [:]
-        var names: Set<String> = []
-        for table in context.tables {
-            names.insert(table.name.lowercased())
-            for column in table.columns {
+        var names = Set(statementContext(text).aliases.keys)
+        for source in sources {
+            // Unqualified, the search path decides between same-named tables, so
+            // the names of all of them count.
+            let candidates = allTables.filter {
+                $0.name.lowercased() == source.name.lowercased()
+                    && (source.schema == nil || $0.schema.lowercased() == source.schema?.lowercased())
+            }
+            guard !candidates.isEmpty, candidates.allSatisfy({ !$0.columns.isEmpty }) else { return empty }
+            names.insert(source.name.lowercased())
+            for column in candidates.flatMap(\.columns) {
                 let key = column.name.lowercased()
                 types[key] = types[key] ?? column.type
                 names.insert(key)
             }
         }
-        names.formUnion(context.aliases.keys)
-        return SQLAutoQuote.Scope(columnTypes: types, identifiers: names)
+        return SQLAutoQuote.Scope(columnTypes: types, identifiers: names, isStatement: true)
     }
 
     /// Rewrites `from.` qualifiers to `to.` within the statement at `caret`,

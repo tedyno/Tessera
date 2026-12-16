@@ -177,14 +177,113 @@ final class SQLAutoQuoteTests: XCTestCase {
         XCTAssertEqual(SQLAutoQuote.quoted(sql, scope: statementScope(sql)), sql)
     }
 
-    func testStatementUpdateSetIsQuoted() {
-        let sql = "UPDATE users SET name = John WHERE id = 3"
-        XCTAssertEqual(SQLAutoQuote.quoted(sql, scope: statementScope(sql)),
-                       "UPDATE users SET name = 'John' WHERE id = 3")
+    func testWritesAreNeverTouched() {
+        assertRunsAsTyped([
+            "UPDATE users SET name = John WHERE id = 3",
+            "UPDATE users SET name = column_added_since_schema_load",
+            "DELETE FROM users WHERE name = John",
+            "INSERT INTO users (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET name = John",
+            "REPLACE INTO users SELECT * FROM users WHERE name = John",
+            "EXPLAIN ANALYZE UPDATE users SET name = John",
+            "EXPLAIN ANALYZE DELETE FROM users WHERE name = John",
+            "SELECT * INTO users FROM users WHERE name = John",
+            "/* note */ update users set name = John",
+        ])
     }
 
     func testStatementOutsideScopeIsUntouched() {
         let sql = "SELECT * FROM unknown_table WHERE name = John"
         XCTAssertEqual(SQLAutoQuote.quoted(sql, scope: statementScope(sql)), sql)
+    }
+
+    // MARK: Valid statements must reach the server exactly as typed
+
+    private func assertRunsAsTyped(_ statements: [String], line: UInt = #line) {
+        for sql in statements {
+            XCTAssertEqual(SQLAutoQuote.quoted(sql, scope: statementScope(sql)), sql, line: line)
+        }
+    }
+
+    func testStatementQualifiedReferencesAreNotTouched() {
+        assertRunsAsTyped([
+            "INSERT INTO users (id, name) VALUES (1, 'A') ON CONFLICT (id) DO UPDATE SET name = excluded.name",
+            "INSERT INTO users (id, name) VALUES (1, 'A') ON CONFLICT (id) DO UPDATE SET name = excluded.name::text",
+            "SELECT * FROM users WHERE name = missing.name",
+            "SELECT * FROM users WHERE name = \"v\".\"name\"",
+            "SELECT * FROM users WHERE name = `v`.`name`",
+            "SELECT * FROM users WHERE name = app.full_name(id)",
+            "SELECT * FROM users WHERE name IN (v.name)",
+            "SELECT * FROM users WHERE name BETWEEN v.name AND v.name",
+        ])
+    }
+
+    func testStatementWithDerivedTableIsNotTouched() {
+        assertRunsAsTyped([
+            "UPDATE users u SET name = v.name FROM (VALUES (1, 'A')) AS v(id, name) WHERE u.id = v.id",
+            "UPDATE users u SET name = novy FROM (VALUES (1, 'A')) AS v(id, novy) WHERE u.id = v.id",
+            "SELECT * FROM users u, LATERAL (SELECT 'A' AS name) v WHERE u.name = v.name",
+            "SELECT * FROM users u JOIN (SELECT 'A' AS novy) v ON u.name = novy",
+            "SELECT * FROM users u JOIN orders o ON o.user_id = u.id, (SELECT 'A' AS novy) v WHERE u.name = novy",
+            "SELECT * FROM users u, unnest($1) novy WHERE u.name = novy",
+            "DELETE FROM users USING (SELECT 'A' AS novy) v WHERE name = novy",
+            "INSERT INTO users (id, name) VALUES (1, 'A') AS new(i, n) ON DUPLICATE KEY UPDATE name = n",
+        ])
+    }
+
+    func testStatementWithUnknownTableIsNotTouched() {
+        assertRunsAsTyped([
+            "SELECT * FROM users u JOIN unknown_table x ON u.name = x.name",
+            "SELECT * FROM users u JOIN unknown_table x ON u.name = nickname",
+            "SELECT * FROM users u, unknown_table x WHERE u.name = nickname",
+            "SELECT * FROM orders o JOIN other.users u ON o.state = nickname",
+        ])
+    }
+
+    func testStatementWithCTEIsNotTouched() {
+        assertRunsAsTyped([
+            "WITH v AS (SELECT 1 AS id, 'A' AS name) UPDATE users u SET name = v.name FROM v WHERE u.id = v.id",
+            "WITH v AS (SELECT 'A' AS novy) SELECT * FROM users u JOIN v ON u.name = novy",
+        ])
+    }
+
+    func testRoutineBodyIsNotTouched() {
+        assertRunsAsTyped([
+            "CREATE FUNCTION f(p_name text) RETURNS void LANGUAGE sql AS $$ UPDATE users SET name = p_name $$",
+            "DO $$ DECLARE v_name text; BEGIN UPDATE users SET name = v_name; END $$",
+        ])
+    }
+
+    func testStatementExpressionsAreNotTouched() {
+        assertRunsAsTyped([
+            "SELECT * FROM users WHERE name = name || id",
+            "SELECT * FROM users WHERE name = id::text",
+            "SELECT * FROM users WHERE name = 5 * id",
+            "SELECT * FROM users WHERE name = `name`",
+            "SELECT * FROM users WHERE name = \"name\" || \"id\"",
+            "SELECT * FROM users WHERE name = current_user",
+            "SELECT * FROM users WHERE name = 0x4A6F",
+            "SELECT * FROM users JOIN orders ON orders.user_id = users.id WHERE name = state",
+        ])
+    }
+
+    func testStatementStillQuotesWhatCannotBeSQL() {
+        let cases = [
+            ("SELECT * FROM users WHERE name = foo@bar.com", "SELECT * FROM users WHERE name = 'foo@bar.com'"),
+            ("SELECT * FROM users WHERE name = \"John\"", "SELECT * FROM users WHERE name = 'John'"),
+            ("SELECT * FROM public.users AS u, orders WHERE u.name = John Doe",
+             "SELECT * FROM public.users AS u, orders WHERE u.name = 'John Doe'"),
+            ("SELECT * FROM users WHERE name IN (John, Jane)", "SELECT * FROM users WHERE name IN ('John', 'Jane')"),
+            ("EXPLAIN SELECT * FROM users WHERE name = John", "EXPLAIN SELECT * FROM users WHERE name = 'John'"),
+            ("SELECT * FROM users, orders WHERE state = open", "SELECT * FROM users, orders WHERE state = 'open'"),
+            ("SELECT * FROM users JOIN orders USING (id) WHERE state = open FOR UPDATE",
+             "SELECT * FROM users JOIN orders USING (id) WHERE state = 'open' FOR UPDATE"),
+        ]
+        for (sql, expected) in cases {
+            XCTAssertEqual(SQLAutoQuote.quoted(sql, scope: statementScope(sql)), expected)
+        }
+    }
+
+    func testFilterStillQuotesDottedText() {
+        XCTAssertEqual(quoted("email = firma.cz"), "email = 'firma.cz'")
     }
 }

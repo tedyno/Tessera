@@ -18,7 +18,7 @@ public protocol ConsolePipeline: Sendable {
     func substituteParameters(in statement: String, values: [String: String]) -> String
     /// Destructive-statement warnings that need explicit confirmation.
     func safetyWarnings(in statement: String) -> [SQLSafety.Warning]
-    /// Final rewrite before execution — bare-value auto-quoting for SQL, a
+    /// Final rewrite before execution — bare-value auto-quoting for SQL queries (never writes), a
     /// passthrough for engines whose commands must run exactly as typed.
     func rewriteForRun(_ statement: String, completion: SQLCompletionEngine?) -> String
     /// Whether the engine produces query plans (drives the Explain UI).
