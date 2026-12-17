@@ -371,6 +371,36 @@ class MySQLSessionTests: XCTestCase {
         XCTAssertEqual(after, ["a", "b"])
     }
 
+    /// The plan has to be that of the query as written, not cut off like the last result.
+    func testExplainIgnoresTheRowCapOfTheLastQuery() async throws {
+        let limit = "SHOW SESSION VARIABLES LIKE 'sql_select_limit'"
+        let usual = try await driver.execute(limit, maxRows: nil).rows
+        _ = try await driver.execute("SELECT * FROM session_probe", maxRows: 1)
+        let capped = try await driver.execute(limit, maxRows: nil).rows
+        XCTAssertEqual(capped.first?.last?.text, "2")
+        _ = try await driver.execute("EXPLAIN SELECT * FROM session_probe ORDER BY name", maxRows: 1)
+        let after = try await driver.execute(limit, maxRows: nil).rows
+        XCTAssertEqual(after.first?.last?.text, usual.first?.last?.text)
+    }
+
+    /// A stop that comes too late for the export must not end what runs next.
+    func testFailedExportLeavesTheNextStatementAlone() async throws {
+        final class FullDisk: RowSink, @unchecked Sendable {
+            struct Failure: Error {}
+            func begin(columns: [ColumnDescriptor]) throws {}
+            func write(_ rows: [[Cell]]) throws { throw Failure() }
+            func finish() throws {}
+        }
+        for _ in 0..<5 {
+            do {
+                try await driver.stream("SELECT id FROM session_probe", batchSize: 1, into: FullDisk())
+                XCTFail("expected the sink's error")
+            } catch is FullDisk.Failure {}
+            let slept = try await driver.execute("SELECT SLEEP(0.3)", maxRows: nil)
+            XCTAssertEqual(slept.rows.first?.first?.text, "0")
+        }
+    }
+
     /// The test servers listen on IPv4 only, and `localhost` resolves to `::1` first.
     func testLocalhostFallsBackToTheAddressThatAnswers() async throws {
         let env = ProcessInfo.processInfo.environment

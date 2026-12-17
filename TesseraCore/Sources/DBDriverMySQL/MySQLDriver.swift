@@ -249,7 +249,14 @@ public actor MySQLDriver: DatabaseDriver {
     /// Has the server stop a SELECT after `limit` rows rather than sending all of them.
     /// It only affects statements without a LIMIT of their own.
     private func setSelectLimit(_ limit: Int?, for sql: String, on connection: MySQLConnection) async throws {
-        guard limit != selectLimit, SQLText.isRead(sql, syntax: serverSyntax) else { return }
+        var limit = limit
+        if !SQLText.isRead(sql, syntax: serverSyntax) {
+            // A plan has to be that of the query as written. Nothing else minds the limit.
+            guard ["EXPLAIN", "ANALYZE", "DESCRIBE", "DESC"]
+                .contains(SQLText.leadingKeyword(sql, syntax: serverSyntax)) else { return }
+            limit = nil
+        }
+        guard limit != selectLimit else { return }
         do {
             try await Self.send("SET SESSION sql_select_limit = \(limit.map(String.init) ?? "DEFAULT")", on: connection)
         } catch {
@@ -287,8 +294,11 @@ public actor MySQLDriver: DatabaseDriver {
         do {
             let outcome = try await send(sql, on: connection,
                                          onColumns: { writer.begin($0) }, onRow: { writer.append($0) })
+            // Over or not, a stop still on its way would hit the next statement.
+            await writer.stopping?.value
             if !outcome.returnedRows { writer.begin([]) }
         } catch {
+            await writer.stopping?.value
             throw writer.failure ?? error
         }
         try writer.finish()
@@ -315,12 +325,13 @@ public actor MySQLDriver: DatabaseDriver {
     private final class SinkWriter: @unchecked Sendable {
         private let sink: RowSink
         private let batchSize: Int
-        private let onFailure: () -> Void
+        private let onFailure: () -> Task<Void, Never>
         private var columns: [MySQLTextQuery.Column] = []
         private var batch: [[Cell]] = []
         private(set) var failure: Error?
+        private(set) var stopping: Task<Void, Never>?
 
-        init(sink: RowSink, batchSize: Int, onFailure: @escaping () -> Void) {
+        init(sink: RowSink, batchSize: Int, onFailure: @escaping () -> Task<Void, Never>) {
             self.sink = sink
             self.batchSize = batchSize
             self.onFailure = onFailure
@@ -348,7 +359,7 @@ public actor MySQLDriver: DatabaseDriver {
         private func attempt(_ work: () throws -> Void) {
             do { try work() } catch {
                 failure = error
-                onFailure()
+                stopping = onFailure()
             }
         }
     }
