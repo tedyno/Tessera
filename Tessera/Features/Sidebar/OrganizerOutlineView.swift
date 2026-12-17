@@ -176,6 +176,8 @@ struct OrganizerOutlineView: NSViewRepresentable {
     /// Opens a query tab bound to a connection (⌘T from its context menu).
     var onNewQueryTab: (UUID) -> Void = { _ in }
     var onCompareSchema: (UUID) -> Void = { _ in }
+    /// Compares two connections, the upper one being the source.
+    var onCompareSchemas: (UUID, UUID) -> Void = { _, _ in }
     /// Sets the MCP access level of the given profiles (one connection, a whole
     /// container's contents, or a multi-selection).
     var onSetMCPAccess: ([UUID], MCPAccessLevel) -> Void = { _, _ in }
@@ -310,6 +312,7 @@ struct OrganizerOutlineView: NSViewRepresentable {
         coordinator.onImport = onImport
         coordinator.onNewQueryTab = onNewQueryTab
         coordinator.onCompareSchema = onCompareSchema
+        coordinator.onCompareSchemas = onCompareSchemas
         coordinator.onSetMCPAccess = onSetMCPAccess
         coordinator.onSetReadOnly = onSetReadOnly
         coordinator.onOpenMCPSettings = onOpenMCPSettings
@@ -346,6 +349,7 @@ struct OrganizerOutlineView: NSViewRepresentable {
         var onImport: (UUID) -> Void = { _ in }
         var onNewQueryTab: (UUID) -> Void = { _ in }
         var onCompareSchema: (UUID) -> Void = { _ in }
+        var onCompareSchemas: (UUID, UUID) -> Void = { _, _ in }
         var onSetMCPAccess: ([UUID], MCPAccessLevel) -> Void = { _, _ in }
         var onSetReadOnly: ([UUID], Bool) -> Void = { _, _ in }
         var onOpenMCPSettings: () -> Void = { }
@@ -909,7 +913,7 @@ struct OrganizerOutlineView: NSViewRepresentable {
                 return menu
             }
             // Right-clicking a row that's already part of a multi-selection operates
-            // on the whole selection — only delete gets a batch form; every other
+            // on the whole selection — only a few actions have a batch form; every other
             // per-item action (rename, color, connect…) doesn't generalize across a
             // mixed selection, so it stays scoped to just the clicked row below.
             if outlineView.selectedRowIndexes.count > 1, outlineView.selectedRowIndexes.contains(row) {
@@ -978,8 +982,13 @@ struct OrganizerOutlineView: NSViewRepresentable {
         private func batchMenu(for rows: IndexSet) -> NSMenu {
             guard let outlineView else { return NSMenu() }
             let menu = NSMenu()
-            menu.addItem(batchColorMenuItem())
             let selected = rows.compactMap { outlineView.item(atRow: $0) as? OrganizerItem }
+            if let pair = comparablePair(selected) {
+                add(menu, String(localized: "Compare These Two Schemas"), #selector(actionCompareSelection(_:)), nil)
+                    .representedObject = pair
+                menu.addItem(.separator())
+            }
+            menu.addItem(batchColorMenuItem())
             let profiles = selected.flatMap { profileIDs(under: $0) }
             if let readOnly = readOnlyMenuItem(for: profiles) { menu.addItem(readOnly) }
             if let mcp = mcpMenuItem(for: profiles) { menu.addItem(mcp) }
@@ -1234,6 +1243,19 @@ struct OrganizerOutlineView: NSViewRepresentable {
         @objc private func actionNewQueryTab(_ sender: NSMenuItem) {
             if let profileID = profileID(from: sender) { onNewQueryTab(profileID) }
         }
+        /// The two connections that make up a selection, if their schemas can be compared.
+        private func comparablePair(_ items: [OrganizerItem]) -> [UUID]? {
+            let profiles = items.compactMap { model.organizer.profileID(forNode: $0.id) }.compactMap { model.profile(id: $0) }
+            guard items.count == 2, profiles.count == 2, profiles[0].id != profiles[1].id,
+                  profiles[0].kind.isComparable(with: profiles[1].kind) else { return nil }
+            return profiles.map(\.id)
+        }
+
+        @objc private func actionCompareSelection(_ sender: NSMenuItem) {
+            guard let pair = sender.representedObject as? [UUID], pair.count == 2 else { return }
+            onCompareSchemas(pair[0], pair[1])
+        }
+
         @objc private func actionCompareSchema(_ sender: NSMenuItem) {
             if let profileID = profileID(from: sender) { onCompareSchema(profileID) }
         }

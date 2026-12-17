@@ -189,6 +189,7 @@ private struct OrganizerSidebarColumn: View {
                 onImport: { app.importConnection(profileID: $0) },
                 onNewQueryTab: { app.newQueryTab(profileID: $0) },
                 onCompareSchema: { app.openComparison(profileID: $0) },
+                onCompareSchemas: { app.openComparison(profileID: $0, with: $1) },
                 connectionDot: { app.connectionDot(profileID: $0) },
                 statusVersion: app.sessionStatusVersion,
                 onDisconnectAll: { app.disconnectAll() },

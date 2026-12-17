@@ -1186,10 +1186,13 @@ final class AppModel {
     // MARK: Comparing schemas
 
     /// Opens a comparison that starts from a connection, or from the one in use.
-    func openComparison(profileID: UUID? = nil) {
+    /// With both sides given it compares right away.
+    func openComparison(profileID: UUID? = nil, with targetID: UUID? = nil) {
         let candidate = profileID ?? console.currentProfileID
         let profile = candidate.flatMap { connections.profile(id: $0) }.flatMap { $0.kind.isKeyValue ? nil : $0 }
-        console.openComparison(source: profile?.id, session: profile.map { ensureSession(profile: $0) })
+        let tab = console.openComparison(source: profile?.id, target: targetID,
+                                         session: profile.map { ensureSession(profile: $0) })
+        if targetID != nil { compareSchemas(in: tab) }
     }
 
     /// The connections the source can be compared with, or any SQL one while it's unchosen.

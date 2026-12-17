@@ -579,11 +579,6 @@ final class QueryConsoleModel {
         NSApplication.shared.requestUserAttention(.informationalRequest)
     }
 
-    /// Runs a multi-statement script (e.g. a loaded `.sql` file) against the tab's
-    /// session, statement by statement, stopping on the first error. Shows the last
-    /// result; on failure reports which statement failed.
-    func runScript(_ tab: QueryTab) async {
-        guard let session = tab.session, !tab.isRunning else { return }
     /// Connects a tab ahead of what is to run on it. Says in the tab why it can't.
     func connect(_ tab: QueryTab) async -> Bool {
         guard !tab.isRunning else { return false }
@@ -599,6 +594,11 @@ final class QueryConsoleModel {
         }
     }
 
+    /// Runs a multi-statement script (e.g. a loaded `.sql` file) against the tab's
+    /// session, statement by statement, stopping on the first error. Shows the last
+    /// result; on failure reports which statement failed.
+    func runScript(_ tab: QueryTab) async {
+        guard let session = tab.session, !tab.isRunning else { return }
         let clock = ContinuousClock()
         let started = clock.now
         tab.clearBatch()
@@ -937,13 +937,15 @@ final class QueryConsoleModel {
     }
 
     /// Opens a comparison of two connections' schemas; `source` may still be unchosen.
-    func openComparison(source: UUID?, session: ConnectionSession?) {
+    @discardableResult
+    func openComparison(source: UUID?, target: UUID? = nil, session: ConnectionSession?) -> QueryTab {
         let tab = QueryTab(title: String(localized: "Compare Schemas"))
         tab.kind = .comparison
         tab.session = session
-        tab.comparison = SchemaComparisonModel(sourceID: source)
+        tab.comparison = SchemaComparisonModel(sourceID: source, targetID: target)
         tabs.append(tab)
         activate(tab)
+        return tab
     }
 
     /// Shows the MCP activity; one tab of it is enough.
