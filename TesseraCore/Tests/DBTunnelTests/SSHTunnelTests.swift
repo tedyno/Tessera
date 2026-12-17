@@ -5,9 +5,14 @@ import DBDriverPostgres
 
 /// SSH tunnel integration test. Skipped unless a test SSH server is provided.
 ///
-/// Set: TESSERA_SSH_HOST, TESSERA_SSH_PORT, TESSERA_SSH_USER, TESSERA_SSH_PASSWORD,
+/// Set: TESSERA_SSH_HOST, TESSERA_SSH_PORT, TESSERA_SSH_USER,
+/// TESSERA_SSH_PASSWORD or TESSERA_SSH_KEY (path of a private key),
 /// TESSERA_SSH_TARGET_HOST, TESSERA_SSH_TARGET_PORT
 final class SSHTunnelTests: XCTestCase {
+
+    private static func authMethod(_ env: [String: String]) -> SSHAuthMethod {
+        env["TESSERA_SSH_KEY"].map { .privateKey(path: $0) } ?? .password
+    }
 
     func testTunnelForwardsToTarget() async throws {
         let env = ProcessInfo.processInfo.environment
@@ -19,7 +24,7 @@ final class SSHTunnelTests: XCTestCase {
         let port = Int(env["TESSERA_SSH_PORT"] ?? "22") ?? 22
         let targetPort = Int(env["TESSERA_SSH_TARGET_PORT"] ?? "5432") ?? 5432
 
-        let ssh = SSHConfig(host: host, port: port, username: user, authMethod: .password)
+        let ssh = SSHConfig(host: host, port: port, username: user, authMethod: Self.authMethod(env))
         let secrets = Secrets(sshPassword: env["TESSERA_SSH_PASSWORD"])
 
         let tunnel = SSHTunnel()
@@ -60,7 +65,7 @@ final class SSHTunnelTests: XCTestCase {
         let port = Int(env["TESSERA_SSH_PORT"] ?? "22") ?? 22
         let targetPort = Int(env["TESSERA_SSH_TARGET_PORT"] ?? "5432") ?? 5432
 
-        let ssh = SSHConfig(host: host, port: port, username: user, authMethod: .password)
+        let ssh = SSHConfig(host: host, port: port, username: user, authMethod: Self.authMethod(env))
         let tunnel = SSHTunnel()
         let endpoint = try await tunnel.start(
             ssh: ssh, secrets: Secrets(sshPassword: env["TESSERA_SSH_PASSWORD"]),
