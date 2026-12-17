@@ -65,11 +65,24 @@ struct SchemaComparisonView: View {
 
     private func side(isSource: Bool, isPresented: Binding<Bool>) -> some View {
         let id = isSource ? model.sourceID : model.targetID
-        let name = connections.first { $0.id == id }?.name
+        let chosen = connections.first { $0.id == id }
         return HStack(spacing: 6) {
             Text(isSource ? "Source" : "Target").font(.caption).foregroundStyle(.secondary)
             Button { isPresented.wrappedValue = true } label: {
-                Label { name.map { Text(verbatim: $0) } ?? Text("Choose…") } icon: { Image(systemName: "cylinder.split.1x2") }
+                Label {
+                    if let chosen {
+                        // The same name can sit in several workspaces and folders, and
+                        // mixing them up here means a script for the wrong database.
+                        HStack(spacing: 4) {
+                            Text(verbatim: chosen.name)
+                            if !chosen.path.isEmpty {
+                                Text(verbatim: chosen.path.joined(separator: " › ")).foregroundStyle(.secondary)
+                            }
+                        }
+                    } else {
+                        Text("Choose…")
+                    }
+                } icon: { Image(systemName: "cylinder.split.1x2") }
             }
             .buttonStyle(.plain).fixedSize().controlSize(.small).pillChrome()
             .help(isSource ? "The connection whose schema is the model" : "The connection to bring in line with the source")

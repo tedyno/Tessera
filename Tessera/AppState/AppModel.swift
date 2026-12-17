@@ -1217,8 +1217,8 @@ final class AppModel {
               let target = comparison.targetID.flatMap({ connections.profile(id: $0) }) else { return }
         tab.isRunning = true
         tab.task = Task {
-            let script = await comparison.script(objects: objects, sourceName: ensureSession(profile: source).qualifiedName,
-                                                 targetName: ensureSession(profile: target).qualifiedName) {
+            let script = await comparison.script(objects: objects, sourceName: ensureSession(profile: source).pathLabel,
+                                                 targetName: ensureSession(profile: target).pathLabel) {
                 try await self.comparisonSession($0)
             }
             tab.isRunning = false
@@ -1241,7 +1241,7 @@ final class AppModel {
         try Task.checkCancellation()
         if let connected { return connected }
         let session = console.session(for: profileID)
-        throw ConnectionUnavailable(message: [session?.qualifiedName, session?.errorMessage ?? String(localized: "Not connected")]
+        throw ConnectionUnavailable(message: [session?.pathLabel, session?.errorMessage ?? String(localized: "Not connected")]
             .compactMap(\.self).joined(separator: ": "))
     }
 

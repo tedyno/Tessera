@@ -147,7 +147,7 @@ final class SchemaComparisonModel {
         } catch {
             if Task.isCancelled || error as? DatabaseError == .cancelled { throw CancellationError() }
             // Two connections are in play, so the message has to say whose it is.
-            throw ConnectionUnavailable(message: "\(session.qualifiedName): \(ConnectionSession.message(for: error))")
+            throw ConnectionUnavailable(message: "\(session.pathLabel): \(ConnectionSession.message(for: error))")
         }
     }
 
