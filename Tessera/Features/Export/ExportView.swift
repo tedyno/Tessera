@@ -89,6 +89,8 @@ struct ExportView: View {
     @State private var running = false
     @State private var resultSuccess: Bool?
     @State private var resultMessage = ""
+    /// What a successful dump had to leave out.
+    @State private var resultNote: String?
     /// The file the last successful dump wrote — offered to reveal or copy.
     @State private var savedURL: URL?
     /// Size of the output file while the dump runs — see `watchOutputSize`.
@@ -212,6 +214,13 @@ struct ExportView: View {
                     .font(.callout)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                if let resultNote {
+                    Label(resultNote, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                        .font(.callout)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 if success, let savedURL {
                     HStack {
                         Button("Show in Finder") {
@@ -435,6 +444,7 @@ struct ExportView: View {
         guard let outputURL else { return }
         running = true
         resultSuccess = nil
+        resultNote = nil
         savedURL = nil
         let options = DumpOptions(
             schemas: isPostgres ? splitList(schemasText) : [],
@@ -465,10 +475,10 @@ struct ExportView: View {
             switch outcome {
             case .succeeded:
                 resultSuccess = true
-                let note = missing.map { String(localized: "Stored routines and events are missing: \($0.message)") }
-                resultMessage = [String(localized: "Saved to \(outputURL.path)"), note].compactMap(\.self).joined(separator: "\n")
+                resultNote = missing.map { String(localized: "Stored routines and events are missing: \($0.message)") }
+                resultMessage = String(localized: "Saved to \(outputURL.path)")
                 savedURL = outputURL
-                jobs.finish(job, state: .succeeded, detail: note)
+                jobs.finish(job, state: .succeeded, detail: resultNote)
             case .cancelled:
                 jobs.finish(job, state: .cancelled)
             case .failed(let failure):
