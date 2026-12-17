@@ -24,10 +24,29 @@ public enum SQLSafety {
     public static func warnings(in sql: String, syntax: SQLSyntax) -> [Warning] {
         let source = SQLTokens(sql, syntax: syntax)
         return SQLStatements.split(source).filter(\.hasCode).compactMap { statement in
-            guard let risk = risk(of: source.code(in: statement.range)[...]) else { return nil }
+            let code = source.code(in: statement.range)
+            guard let risk = risk(of: code[...]) ?? blockRisk(of: code, in: source, syntax: syntax) else { return nil }
             let text = source.text(statement.range).trimmingCharacters(in: .whitespacesAndNewlines)
             return Warning(risk: risk, statement: text)
         }
+    }
+
+    /// What a Postgres `DO $$ … $$` block would destroy: its body is a string, but it runs.
+    private static func blockRisk(of statement: [SQLCodeToken], in source: SQLTokens,
+                                  syntax: SQLSyntax) -> Risk? {
+        guard statement.first?.isWord("DO") == true else { return nil }
+        for token in statement where token.kind == .string {
+            guard let range = source.dollarQuotedBody(token.range) else { continue }
+            let body = SQLTokens(source.text(range), syntax: syntax)
+            for part in SQLStatements.split(body).filter(\.hasCode) {
+                let code = body.code(in: part.range)
+                // `BEGIN DELETE …` and `IF … THEN DELETE …` start a statement midway.
+                let starts = [0] + code.indices.dropLast()
+                    .filter { code[$0].isWord("BEGIN", "THEN", "ELSE", "LOOP") }.map { $0 + 1 }
+                if let risk = starts.lazy.compactMap({ risk(of: code[$0...]) }).first { return risk }
+            }
+        }
+        return nil
     }
 
     private static func risk(of statement: ArraySlice<SQLCodeToken>) -> Risk? {

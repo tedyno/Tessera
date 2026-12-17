@@ -52,6 +52,21 @@ final class SQLSafetyTests: XCTestCase {
     }
 
     /// EXPLAIN ANALYZE runs the statement; a plain EXPLAIN doesn't.
+    func testLooksInsideADoBlock() {
+        func risk(_ body: String) -> SQLSafety.Risk? {
+            SQLSafety.warnings(in: "DO $$ \(body) $$;", syntax: .postgres).first?.risk
+        }
+        XCTAssertEqual(risk("BEGIN DELETE FROM t; END"), .deleteWithoutWhere)
+        XCTAssertEqual(risk("DECLARE n int; BEGIN SELECT 1 INTO n; UPDATE t SET a = 1; END"), .updateWithoutWhere)
+        XCTAssertEqual(risk("BEGIN IF n > 1 THEN TRUNCATE t; ELSE DROP TABLE t; END IF; END"), .truncate)
+        XCTAssertEqual(risk("BEGIN FOR r IN SELECT 1 LOOP DROP TABLE t; END LOOP; END"), .drop)
+        XCTAssertNil(risk("BEGIN DELETE FROM t WHERE id = 1; RAISE NOTICE 'DROP TABLE t'; END"))
+        XCTAssertNil(risk("BEGIN"))
+        // Creating a function runs nothing.
+        XCTAssertEqual(SQLSafety.warnings(in: "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ BEGIN DELETE FROM t; END $$",
+                                          syntax: .postgres), [])
+    }
+
     func testExplainAnalyzeRunsTheStatement() {
         XCTAssertEqual(risks("EXPLAIN ANALYZE DELETE FROM t"), [.deleteWithoutWhere])
         XCTAssertEqual(risks("EXPLAIN (ANALYZE, BUFFERS) DELETE FROM t"), [.deleteWithoutWhere])
