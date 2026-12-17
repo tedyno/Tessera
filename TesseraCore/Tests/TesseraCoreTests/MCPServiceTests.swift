@@ -44,6 +44,15 @@ private actor FakeSource: MCPDataSource {
         return MCPExportResult(path: "/tmp/result.\(format)", bytes: 7)
     }
 
+    private(set) var comparisons: [String] = []
+    func compareSchemas(source: String, target: String, objects: [String], ignoringNames: Bool,
+                        includingScript: Bool) async throws -> MCPSchemaComparison {
+        comparisons.append("\(source) \(target) \(objects) \(ignoringNames) \(includingScript)")
+        let empty = SchemaDescription(engine: .postgres)
+        return MCPSchemaComparison(SchemaComparison(source: empty, target: empty), selection: nil,
+                                   sourceName: source, targetName: target, script: nil)
+    }
+
     private(set) var exports: [String] = []
     private(set) var imports: [String] = []
 
@@ -80,6 +89,30 @@ final class MCPServiceTests: XCTestCase {
         let content = try XCTUnwrap(result["content"] as? [[String: Any]])
         return (try XCTUnwrap(content.first?["text"] as? String),
                 result["isError"] as? Bool ?? false)
+    }
+
+    func testComparesOnlyTwoExposedConnectionsOfOneEngine() async throws {
+        let source = FakeSource(connections: [writable, readOnly, MCPConnectionInfo(
+            name: "legacy", engine: "mysql", database: "shop", canWrite: false, isConnected: true)])
+        let service = MCPService(source: source)
+        for (left, right) in [("staging", "hidden"), ("hidden", "staging"), ("staging", "staging"), ("staging", "legacy")] {
+            let refused = try await call(service, tool: "compare_schemas", ["source": left, "target": right])
+            XCTAssertTrue(refused.isError, "\(left) \(right)")
+        }
+        let missing = try await call(service, tool: "compare_schemas", ["source": "staging"])
+        XCTAssertTrue(missing.isError)
+        var comparisons = await source.comparisons
+        XCTAssertEqual(comparisons, [])
+
+        // Reading is all it takes, so neither side has to allow writing.
+        let plain = try await call(service, tool: "compare_schemas", ["source": "prod", "target": "staging"])
+        XCTAssertFalse(plain.isError)
+        _ = try await call(service, tool: "compare_schemas", [
+            "source": "staging", "target": "prod", "objects": ["orders"], "ignore_names": true, "script": true])
+        comparisons = await source.comparisons
+        XCTAssertEqual(comparisons, ["prod staging [] false false", "staging prod [\"orders\"] true true"])
+        let writes = await source.writeQueries
+        XCTAssertEqual(writes, [])
     }
 
     func testInitializeAdvertisesTools() async throws {

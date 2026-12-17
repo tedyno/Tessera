@@ -138,6 +138,21 @@ public struct MCPService: Sendable {
         case "search":
             return try encodeJSON(await source.search(term: try string(arguments, "term")))
 
+        case "compare_schemas":
+            let names = (source: try string(arguments, "source"), target: try string(arguments, "target"))
+            let engines = (try engine(of: try await requireConnection(names.source)),
+                           try engine(of: try await requireConnection(names.target)))
+            guard names.source != names.target else {
+                throw MCPToolError("“source” and “target” are the same connection.")
+            }
+            guard engines.0.isComparable(with: engines.1) else {
+                throw MCPToolError("\(engines.0.displayName) can't be compared with \(engines.1.displayName).")
+            }
+            return try encodeJSON(await source.compareSchemas(
+                source: names.source, target: names.target, objects: stringList(arguments, "objects"),
+                ignoringNames: arguments["ignore_names"].flatMap(boolValue) ?? false,
+                includingScript: arguments["script"].flatMap(boolValue) ?? false))
+
         case "sample_table":
             let connection = try string(arguments, "connection")
             let info = try await requireConnection(connection)

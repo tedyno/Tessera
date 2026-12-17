@@ -243,6 +243,10 @@ public protocol MCPDataSource: Sendable {
     func listTables(connection: String, schema: String?) async throws -> [MCPTableInfo]
     func describeTable(connection: String, schema: String?, table: String) async throws -> MCPTableDetail
     func search(term: String) async -> MCPSearchResult
+    /// Reads both schemas and compares them, `objects` limiting the result to those names.
+    /// Changes nothing: the script is only returned.
+    func compareSchemas(source: String, target: String, objects: [String], ignoringNames: Bool,
+                        includingScript: Bool) async throws -> MCPSchemaComparison
 
     /// Runs a statement already classified as read-only.
     func runReadQuery(connection: String, sql: String, limit: Int?) async throws -> MCPQueryResult
@@ -296,6 +300,11 @@ public protocol MCPDataSource: Sendable {
 
 public extension MCPDataSource {
     func clientIdentified(name: String, version: String?) async {}
+
+    func compareSchemas(source: String, target: String, objects: [String], ignoringNames: Bool,
+                        includingScript: Bool) async throws -> MCPSchemaComparison {
+        throw MCPToolError("Comparing schemas is not available.")
+    }
 
     /// Rendering needs the app's diagram views; a headless data source opts out.
     func exportDiagram(connection: String, schema: String, table: String?,

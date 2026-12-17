@@ -10,7 +10,7 @@ final class MCPToolAnnotationsTests: XCTestCase {
     /// a file in a folder Tessera chose.
     private static let readOnly: Set<String> = [
         "list_connections", "server_info", "list_schemas", "list_tables",
-        "describe_table", "search", "sample_table", "explain_query", "list_organizer",
+        "describe_table", "search", "compare_schemas", "sample_table", "explain_query", "list_organizer",
         "export_dump", "export_result", "export_diagram",
     ]
 

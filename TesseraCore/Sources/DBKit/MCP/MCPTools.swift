@@ -40,6 +40,25 @@ enum MCPTools {
              properties: ["term": stringSchema("Text to look for.")],
              required: ["term"]),
 
+        tool(name: "compare_schemas", behavior: .read,
+             description: "Compare the schemas of two connections of the same engine (MySQL and "
+                        + "MariaDB count as one): tables with their columns, indexes and "
+                        + "constraints, views, enums and sequences. Lists only what differs. "
+                        + "Functions, triggers, privileges, comments, partitions and column order "
+                        + "are not compared. Can also return the SQL that would make the target "
+                        + "match the source; it is never run, and swapping the two connections "
+                        + "gives the script for the other direction.",
+             properties: ["source": stringSchema("Connection whose schema is the model."),
+                          "target": stringSchema("Connection that would be changed to match it."),
+                          "objects": arraySchema("Optional names to limit the result to, as table or "
+                                               + "schema.table. Objects only one side has then come "
+                                               + "with their definition."),
+                          "ignore_names": booleanSchema("Leave out indexes and constraints that "
+                                                      + "differ in name alone (default false)."),
+                          "script": booleanSchema("Include the SQL script (default false). What "
+                                                + "would lose data is commented out in it.")],
+             required: ["source", "target"]),
+
         tool(name: "sample_table", behavior: .read,
              description: "Return a few rows from a table without writing SQL. Always read-only.",
              properties: ["connection": stringSchema("Connection name."),

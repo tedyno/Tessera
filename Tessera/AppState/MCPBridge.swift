@@ -160,6 +160,49 @@ final class MCPBridge: MCPDataSource {
                                searched: searched.sorted(), skipped: skipped.sorted())
     }
 
+    // MARK: Comparing schemas
+
+    /// No approval: it reads what `describe_table` and read-only queries return anyway, and
+    /// the script goes to the client without being run.
+    func compareSchemas(source: String, target: String, objects: [String], ignoringNames: Bool,
+                        includingScript: Bool) async throws -> MCPSchemaComparison {
+        let entry = app.mcpAudit.begin(tool: "compare_schemas", connection: source, profileID: exposed[source]?.id,
+                                       detail: "\(source) → \(target)")
+        return try await logged(entry, { _ in .done }) {
+            async let sourceSide = describe(source)
+            async let targetSide = describe(target)
+            let sides = try await (sourceSide, targetSide)
+            let comparison = await Task.detached(priority: .userInitiated) {
+                SchemaComparison(source: sides.0, target: sides.1, ignoringNames: ignoringNames)
+            }.value
+            let selection = try MCPSchemaComparison.selection(objects, in: comparison)
+            var script: String?
+            if includingScript, !comparison.objects.isEmpty, selection?.isEmpty != true {
+                let tables = SchemaSyncScript.tablesToPrint(for: comparison, objects: selection)
+                let statements = tables.isEmpty ? [:] : try await withSession(source, readOnly: true) {
+                    try await SchemaReader.createStatements(for: tables, $1, engine: $0.engine)
+                }
+                script = SchemaSyncScript.text(for: comparison, objects: selection, createStatements: statements,
+                                               sourceName: source, targetName: target)
+            }
+            return MCPSchemaComparison(comparison, selection: selection, sourceName: source, targetName: target,
+                                       script: script)
+        }
+    }
+
+    private func describe(_ connection: String) async throws -> SchemaDescription {
+        do {
+            return try await withSession(connection, readOnly: true) {
+                try await SchemaReader.describe($1, engine: $0.engine)
+            }
+        } catch let error as MCPToolError {
+            throw error
+        } catch {
+            // Two connections are in play, so the message has to say whose it is.
+            throw MCPToolError("“\(connection)”: \(Self.message(for: error))")
+        }
+    }
+
     // MARK: Queries
 
     /// Runs `work` on a connection of its own, closed afterwards. For reads the server
