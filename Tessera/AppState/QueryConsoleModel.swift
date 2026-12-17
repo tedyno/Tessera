@@ -584,6 +584,21 @@ final class QueryConsoleModel {
     /// result; on failure reports which statement failed.
     func runScript(_ tab: QueryTab) async {
         guard let session = tab.session, !tab.isRunning else { return }
+    /// Connects a tab ahead of what is to run on it. Says in the tab why it can't.
+    func connect(_ tab: QueryTab) async -> Bool {
+        guard !tab.isRunning else { return false }
+        tab.isRunning = true
+        defer { tab.isRunning = false }
+        tab.errorMessage = nil
+        do {
+            _ = try await driver(for: tab)
+            return !Task.isCancelled
+        } catch {
+            if !Task.isCancelled { tab.errorMessage = ConnectionSession.message(for: error) }
+            return false
+        }
+    }
+
         let clock = ContinuousClock()
         let started = clock.now
         tab.clearBatch()

@@ -1734,13 +1734,18 @@ final class AppModel {
     func runSQLFile() {
         guard let (url, text) = pickSQLFile() else { return }
         guard let tab = loadFileIntoTab(url: url, text: text) else { return }
-        // Through the engine's pipeline, not the SQL scan directly: a file of
-        // Redis commands must get the FLUSH confirmation too.
-        let pipeline = console.pipeline(for: tab)
-        let statements = pipeline.scriptStatements(in: text)
-        confirming(tab, warnings: statements.flatMap { pipeline.safetyWarnings(in: $0) },
-                   writes: statements.contains(where: pipeline.mayWrite)) { [console] in
-            tab.task = Task { await console.runScript(tab) }
+        tab.task = Task {
+            // Connected first: the server's settings decide where a string ends, so only
+            // then is the script checked as the statements it will run as.
+            guard await console.connect(tab) else { return }
+            // Through the engine's pipeline, not the SQL scan directly: a file of
+            // Redis commands must get the FLUSH confirmation too.
+            let pipeline = console.pipeline(for: tab)
+            let statements = pipeline.scriptStatements(in: tab.sql)
+            confirming(tab, warnings: statements.flatMap { pipeline.safetyWarnings(in: $0) },
+                       writes: statements.contains(where: pipeline.mayWrite)) { [console] in
+                tab.task = Task { await console.runScript(tab) }
+            }
         }
     }
 
