@@ -65,6 +65,10 @@ public struct QueryResult: Sendable {
     /// a document without mistaking a one-row collection for it.
     public var isSingleValue: Bool
 
+    /// How many rows the statement returned, or changed when it returned none. Nil when
+    /// the server said neither, as after a CREATE.
+    public var countOfRows: Int? { returnsRows || !rows.isEmpty ? rows.count : rowsAffected }
+
     public init(
         columns: [ColumnDescriptor] = [],
         rows: [[Cell]] = [],

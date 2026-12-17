@@ -547,7 +547,7 @@ final class QueryConsoleModel {
             tab.currentPlan = plan
             let ms = result.elapsed.map(Self.milliseconds)
             tab.elapsedMS = ms
-            recordHistory(sql: sql, session: session, rowCount: result.rows.count, elapsedMS: ms,
+            recordHistory(sql: sql, session: session, rowCount: result.countOfRows, elapsedMS: ms,
                           schema: tab.kind == .data ? tab.dataSchema : nil,
                           table: tab.kind == .data ? tab.dataTable : nil)
         } catch {
@@ -623,7 +623,7 @@ final class QueryConsoleModel {
                 // History is written to disk once after the loop — a long script
                 // would otherwise re-encode the whole file per statement.
                 recordHistory(sql: statement, session: session,
-                              rowCount: lastResult?.rows.count ?? 0, elapsedMS: nil,
+                              rowCount: lastResult?.countOfRows, elapsedMS: nil,
                               persist: false)
             }
             if tab.session === session {
@@ -1452,7 +1452,7 @@ final class QueryConsoleModel {
         }
         do {
             _ = try await driver.execute(sql)
-            recordHistory(sql: sql, session: session, rowCount: 0, elapsedMS: nil)
+            recordHistory(sql: sql, session: session, rowCount: nil, elapsedMS: nil)
             await session.refreshSchema()
             if let table {
                 await reloadDataViews(schema: table.schema, table: table.name, on: session)
@@ -1582,7 +1582,7 @@ final class QueryConsoleModel {
 
     /// `persist: false` lets a caller batch many entries (a script run) and write
     /// the history file once afterwards instead of re-encoding it per statement.
-    private func recordHistory(sql: String, session: ConnectionSession, rowCount: Int, elapsedMS: Int?,
+    private func recordHistory(sql: String, session: ConnectionSession, rowCount: Int?, elapsedMS: Int?,
                                persist: Bool = true,
                                schema: String? = nil, table: String? = nil) {
         // Collapse a re-run of the identical query on the same connection (e.g.
