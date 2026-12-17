@@ -231,8 +231,9 @@ struct DetailResultsArea: View {
     private func successText(_ tab: QueryTab, _ result: QueryResult) -> String {
         var parts = [String(localized: "Query executed")]
         if let affected = result.rowsAffected {
-            parts.append("\(affected) " + (affected == 1 ? String(localized: "row affected")
-                                                         : String(localized: "rows affected")))
+            // The same wording as the status bar, so each language keeps its own plurals.
+            parts.append(String(AttributedString(
+                localized: "^[\(affected) row](inflect: true) affected").characters))
         }
         if let ms = tab.elapsedMS { parts.append("\(ms) ms") }
         return parts.joined(separator: " · ")
