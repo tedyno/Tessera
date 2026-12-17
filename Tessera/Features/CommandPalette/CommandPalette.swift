@@ -60,14 +60,16 @@ struct CommandPalette: View {
                     }
                     ForEach(Array(commands.enumerated()), id: \.element.id) { index, command in
                         row(command, selected: index == selection)
-                            .id(index)
                             .contentShape(Rectangle())
                             .onTapGesture { run(command) }
                     }
                 }
             }
             .onChange(of: selection) { _, new in
-                withAnimation(.easeOut(duration: 0.1)) { proxy.scrollTo(new, anchor: .center) }
+                // By the command, not the row number: a row known by its number keeps
+                // showing the command it had before the list was filtered.
+                guard commands.indices.contains(new) else { return }
+                withAnimation(.easeOut(duration: 0.1)) { proxy.scrollTo(commands[new].id, anchor: .center) }
             }
         }
     }

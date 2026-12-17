@@ -1,3 +1,4 @@
+import DBKit
 import SwiftUI
 
 /// A searchable connection picker (the tab toolbar's combobox). Type to filter;
@@ -20,18 +21,9 @@ struct ConnectionPickerPopover: View {
     }
 
     private var results: [ConnectionOption] {
-        let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
-        let filtered = needle.isEmpty ? options : options.filter {
-            $0.name.lowercased().contains(needle)
-                || $0.path.joined(separator: "/").lowercased().contains(needle)
-        }
-        return filtered.sorted { a, b in
-            // Deeper shared organizer ancestry ranks first; ties by name.
-            let sa = Self.commonPrefix(a.path, currentPath)
-            let sb = Self.commonPrefix(b.path, currentPath)
-            if sa != sb { return sa > sb }
-            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
-        }
+        let byID = Dictionary(options.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return ConnectionFilter.matches(options.map { .init(id: $0.id, name: $0.name, path: $0.path) },
+                                        query: query, near: currentPath).compactMap { byID[$0.id] }
     }
 
     var body: some View {
@@ -68,7 +60,6 @@ struct ConnectionPickerPopover: View {
                     }
                     ForEach(Array(results.enumerated()), id: \.element.id) { index, option in
                         row(option, selected: index == selection)
-                            .id(index)
                             .contentShape(Rectangle())
                             .onTapGesture { choose(option) }
                             // A tap gesture alone can't be reached by VoiceOver.
@@ -85,7 +76,10 @@ struct ConnectionPickerPopover: View {
             // layer so the gradient shows through.
             .background(TransparentScrollBackground())
             .onChange(of: selection) { _, new in
-                withAnimation(.easeOut(duration: 0.1)) { proxy.scrollTo(new, anchor: .center) }
+                // By the connection, not the row number: a row known by its number keeps
+                // showing the connection it had before the list was filtered.
+                guard results.indices.contains(new) else { return }
+                withAnimation(.easeOut(duration: 0.1)) { proxy.scrollTo(results[new].id, anchor: .center) }
             }
         }
     }
@@ -129,11 +123,6 @@ struct ConnectionPickerPopover: View {
     private func choose(_ option: ConnectionOption) {
         isPresented = false
         onSelect(option.id)
-    }
-
-    /// Number of leading path components two connections share (deeper = closer).
-    private static func commonPrefix(_ a: [String], _ b: [String]) -> Int {
-        zip(a, b).prefix { $0 == $1 }.count
     }
 }
 
