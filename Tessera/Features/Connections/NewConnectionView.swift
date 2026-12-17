@@ -327,6 +327,7 @@ struct NewConnectionView: View {
             .disabled(!canSave)
             Spacer()
             Button("Cancel") { dismiss() }
+                .keyboardShortcut(.cancelAction)
             Button("Save") {
                 onSave(makeProfile(), makeSecrets())
                 dismiss()

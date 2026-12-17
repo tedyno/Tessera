@@ -108,6 +108,7 @@ struct ImportView: View {
                 if running { ProgressView().controlSize(.small); Text("Importing…").foregroundStyle(.secondary) }
                 Spacer()
                 Button("Close") { onClose() }
+                    .keyboardShortcut(.cancelAction)
                 Button("Import") { runImport() }
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canRun)

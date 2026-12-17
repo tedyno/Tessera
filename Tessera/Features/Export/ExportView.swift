@@ -255,6 +255,7 @@ struct ExportView: View {
                 }
                 Spacer()
                 Button("Close") { onClose() }
+                    .keyboardShortcut(.cancelAction)
                 Button("Export") { runExport() }
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canRun)

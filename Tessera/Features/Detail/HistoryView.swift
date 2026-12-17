@@ -63,6 +63,7 @@ struct HistoryView: View {
                 Button(role: .destructive) { confirmingClear = true } label: { Text("Clear") }
                     .disabled(scopedEntries.isEmpty)
                 Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
             }
             .padding(.horizontal)
             .padding(.top)

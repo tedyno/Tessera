@@ -35,6 +35,7 @@ struct ConnectionLogView: View {
                 Button(role: .destructive) { log.clear() } label: { Text("Clear") }
                     .disabled(log.entries.isEmpty)
                 Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
             }
             .padding()
 

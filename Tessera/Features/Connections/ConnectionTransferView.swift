@@ -85,6 +85,7 @@ struct ExportConnectionsView: View {
                 Spacer()
                 if result == nil {
                     Button("Cancel") { onClose() }
+                        .keyboardShortcut(.cancelAction)
                     Button("Export…") { Task { await export() } }
                         .keyboardShortcut(.defaultAction)
                         .disabled(working || connections.profiles.isEmpty)
@@ -220,11 +221,13 @@ struct ImportConnectionsView: View {
                     Button("Done") { onClose() }.keyboardShortcut(.defaultAction)
                 } else if let bundle {
                     Button("Cancel") { onClose() }
+                        .keyboardShortcut(.cancelAction)
                     Button("Import") { Task { await apply(bundle) } }
                         .keyboardShortcut(.defaultAction)
                         .disabled(working || connections.importPlan(for: bundle).added.isEmpty)
                 } else {
                     Button("Cancel") { onClose() }
+                        .keyboardShortcut(.cancelAction)
                     Button("Open") { unlock() }
                         .keyboardShortcut(.defaultAction)
                         .disabled(working || password.trimmingCharacters(in: .whitespaces).isEmpty)

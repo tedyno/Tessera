@@ -80,6 +80,7 @@ private struct ContentModals: ViewModifier {
                     VStack(spacing: 12) {
                         Text("Cannot import into this connection.")
                         Button("Close") { app.importSheet = nil }
+                            .keyboardShortcut(.cancelAction)
                     }.padding(30)
                 }
             }
@@ -94,6 +95,7 @@ private struct ContentModals: ViewModifier {
                     VStack(spacing: 12) {
                         Text("Cannot export this connection.")
                         Button("Close") { app.exportSheet = nil }
+                            .keyboardShortcut(.cancelAction)
                     }.padding(30)
                 }
             }
