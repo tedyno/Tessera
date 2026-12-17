@@ -57,4 +57,19 @@ final class MariaDBDriverTests: XCTestCase {
         XCTAssertNotNil(probe)
         XCTAssertEqual(probe?.columns.first { $0.name == "id" }?.isPrimaryKey, true)
     }
+
+    /// Its handshake falls back to the server's own character set, latin1 by default.
+    func testTextTravelsInUTF8() async throws {
+        let (profile, secrets, endpoint) = try makeProfileOrSkip()
+        let driver = MySQLDriver()
+        try await driver.connect(profile: profile, secrets: secrets, endpoint: endpoint)
+        let session = try await driver.dedicatedSession(readOnly: false)
+        for connection in [driver, session] {
+            let result = try await connection.execute(
+                "SELECT @@character_set_client, @@character_set_results, HEX('ů€😀'), _utf8mb4 X'C5AF'", maxRows: nil)
+            XCTAssertEqual(result.rows.first?.map(\.text), ["utf8mb4", "utf8mb4", "C5AFE282ACF09F9880", "ů"])
+        }
+        await session.close()
+        await driver.close()
+    }
 }

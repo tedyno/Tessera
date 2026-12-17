@@ -69,6 +69,10 @@ public actor MySQLDriver: DatabaseDriver {
         guard let target else { throw DatabaseError.notConnected }
         let connection = try await Self.open(target)
         do {
+            // MySQLNIO asks for a collation only MySQL 8 knows. Any other server quietly
+            // falls back to its own default, often latin1: text came back with question
+            // marks and was stored garbled.
+            try await Self.send("SET NAMES utf8mb4", on: connection)
             if readOnly { try await Self.send("SET SESSION TRANSACTION READ ONLY", on: connection) }
             var settings: [String?] = []
             let query = MySQLTextQuery(.query("SELECT CONNECTION_ID(), @@sql_mode"), onRow: { row in
