@@ -76,6 +76,12 @@ final class SQLBatchTests: XCTestCase {
                        "SELECT id, name FROM users")
     }
 
+    func testLabelShowsTheStatementRatherThanTheCommentAheadOfIt() {
+        XCTAssertEqual(SQLBatch.label(for: "-- why\n/* and\nhow */ DROP TABLE t -- now"), "DROP TABLE t -- now")
+        XCTAssertEqual(SQLBatch.label(for: "/*!40000 ALTER TABLE t DISABLE KEYS */"), "/*!40000 ALTER TABLE t DISABLE KEYS */")
+        XCTAssertEqual(SQLBatch.label(for: "-- nothing else"), "-- nothing else")
+    }
+
     func testLabelIsTruncatedWithAnEllipsis() {
         let label = SQLBatch.label(for: String(repeating: "a", count: 100), limit: 10)
         XCTAssertEqual(label.count, 10)

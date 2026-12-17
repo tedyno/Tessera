@@ -68,10 +68,25 @@ public enum SQLBatch {
     }
 
     /// One condensed line for the batch list: runs of whitespace collapsed, so a
-    /// statement formatted across ten lines still reads as a single row.
+    /// statement formatted across ten lines still reads as a single row. Comments ahead
+    /// of the statement would fill it and hide what is about to run.
     public static func label(for sql: String, limit: Int = 60) -> String {
-        let flat = sql.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let flat = withoutLeadingComments(sql).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard flat.count > limit else { return flat }
         return String(flat.prefix(limit - 1)) + "…"
+    }
+
+    private static func withoutLeadingComments(_ sql: String) -> Substring {
+        var rest = sql.drop(while: \.isWhitespace)
+        while true {
+            if rest.hasPrefix("--") {
+                rest = rest.drop { !$0.isNewline }
+            } else if rest.hasPrefix("/*"), !rest.hasPrefix("/*!"), !rest.hasPrefix("/*M!"), let end = rest.range(of: "*/") {
+                rest = rest[end.upperBound...]
+            } else {
+                return rest.isEmpty ? sql[...] : rest
+            }
+            rest = rest.drop(while: \.isWhitespace)
+        }
     }
 }
