@@ -54,6 +54,7 @@ extension DumpRunner.Failure {
         case .cannotStart(let reason): reason
         case .tool(let message): message
         case .exitCode(let code): String(localized: "Exit code \(code)")
+        case .cannotVerifyServer: String(localized: "Through an SSH tunnel, this tool can't check the server's certificate as the connection's TLS mode asks for. A less strict TLS mode in the connection's settings makes it possible.")
         }
     }
 }
@@ -456,16 +457,18 @@ struct ExportView: View {
                              onCancel: { cancellation.cancel() })
         Task {
             let watcher = Task { await watchOutputSize(DumpRunner.partialURL(for: outputURL), job: job) }
-            let outcome = await runner.dump(engine: context.kind, binaryPath: binaryPath, connection: connection,
-                                            options: options, to: outputURL, cancellation: cancellation)
+            let (outcome, missing) = await runner.dumpWithRoutinesIfAllowed(
+                engine: context.kind, binaryPath: binaryPath, connection: connection,
+                options: options, to: outputURL, cancellation: cancellation)
             watcher.cancel()
             running = false
             switch outcome {
             case .succeeded:
                 resultSuccess = true
-                resultMessage = String(localized: "Saved to \(outputURL.path)")
+                let note = missing.map { String(localized: "Stored routines and events are missing: \($0.message)") }
+                resultMessage = [String(localized: "Saved to \(outputURL.path)"), note].compactMap(\.self).joined(separator: "\n")
                 savedURL = outputURL
-                jobs.finish(job, state: .succeeded)
+                jobs.finish(job, state: .succeeded, detail: note)
             case .cancelled:
                 jobs.finish(job, state: .cancelled)
             case .failed(let failure):

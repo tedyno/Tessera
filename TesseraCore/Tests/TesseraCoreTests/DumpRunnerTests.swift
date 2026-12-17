@@ -104,4 +104,37 @@ final class DumpRunnerTests: XCTestCase {
         XCTAssertEqual(half, .failed(.damagedFile))
         XCTAssertFalse(FileManager.default.fileExists(atPath: received.path))
     }
+
+    func testRoutinesAreLeftOutWhenTheAccountMayNotReadThem() async throws {
+        let output = folder.appendingPathComponent("a.sql")
+        func dump(_ body: String, _ options: DumpOptions) async throws -> (DumpRunner.Outcome, DumpRunner.Failure?) {
+            await runner.dumpWithRoutinesIfAllowed(engine: .mysql, binaryPath: try script(body), connection: connection,
+                                                   options: options, to: output)
+        }
+        let denied = "case \"$*\" in *--events*) echo denied >&2; exit 2;; esac; echo tables"
+        let partly = try await dump(denied, DumpOptions(includeRoutines: true))
+        XCTAssertEqual(partly.0, .succeeded)
+        XCTAssertEqual(partly.1, .tool("denied"))
+        XCTAssertEqual(try String(contentsOf: output, encoding: .utf8), "tables\n")
+
+        let whole = try await dump("echo all", DumpOptions(includeRoutines: true))
+        XCTAssertEqual(whole.0, .succeeded)
+        XCTAssertNil(whole.1)
+        let broken = try await dump("echo no >&2; exit 2", DumpOptions(includeRoutines: true))
+        XCTAssertEqual(broken.0, .failed(.tool("no")))
+        XCTAssertNil(broken.1)
+    }
+
+    func testServerThatCannotBeVerifiedIsNotContacted() async throws {
+        let tunnelled = DumpConnection(host: "127.0.0.1", port: 1, serverName: "db.example", user: "u", database: "db",
+                                       tls: .verifyFull)
+        let output = folder.appendingPathComponent("a.sql"), marker = folder.appendingPathComponent("ran")
+        let tool = try script("touch '\(marker.path)'")
+        let dump = await runner.dump(engine: .mysql, binaryPath: tool, connection: tunnelled, options: DumpOptions(), to: output)
+        XCTAssertEqual(dump, .failed(.cannotVerifyServer))
+        let restore = await runner.restore(engine: .mysql, binaryPath: tool, connection: tunnelled, input: .plainSQL,
+                                           from: output, options: RestoreOptions())
+        XCTAssertEqual(restore, .failed(.cannotVerifyServer))
+        XCTAssertEqual(try contents(), [])
+    }
 }

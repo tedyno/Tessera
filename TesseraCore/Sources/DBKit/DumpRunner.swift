@@ -168,6 +168,8 @@ public struct DumpRunner: Sendable {
         /// What the tool said before it gave up.
         case tool(String)
         case exitCode(Int32)
+        /// See `DumpTool.canVerify`.
+        case cannotVerifyServer
     }
 
     /// Streams a dump to `outputURL`, optionally piped through gzip. The file appears —
@@ -177,6 +179,7 @@ public struct DumpRunner: Sendable {
                      options: DumpOptions, to outputURL: URL,
                      cancellation: Cancellation = Cancellation()) async -> Outcome {
         let client = DumpClient(engine: engine, version: await version(binaryPath: binaryPath))
+        guard DumpTool.canVerify(client: client, connection: connection) else { return .failed(.cannotVerifyServer) }
         let partial = Self.partialURL(for: outputURL)
         let tool = Process()
         tool.executableURL = URL(fileURLWithPath: binaryPath)
@@ -214,6 +217,28 @@ public struct DumpRunner: Sendable {
         return .succeeded
     }
 
+    /// `dump`, but when it fails with stored routines and events, once more without them:
+    /// they take privileges an application's account rarely has, and the tables are worth
+    /// having. `missingRoutines` is then why they aren't there.
+    public func dumpWithRoutinesIfAllowed(
+        engine: DatabaseKind, binaryPath: String, connection: DumpConnection, options: DumpOptions,
+        to outputURL: URL, cancellation: Cancellation = Cancellation()
+    ) async -> (outcome: Outcome, missingRoutines: Failure?) {
+        func run(_ options: DumpOptions) async -> Outcome {
+            await dump(engine: engine, binaryPath: binaryPath, connection: connection, options: options,
+                       to: outputURL, cancellation: cancellation)
+        }
+        let outcome = await run(options)
+        // Only what the tool itself objected to can be down to the routines.
+        guard engine.isMySQLFamily, options.includeRoutines, options.includeStructure,
+              options.tables.allSatisfy(\.isEmpty), case .failed(let failure) = outcome, case .tool = failure
+        else { return (outcome, nil) }
+        var rest = options
+        rest.includeRoutines = false
+        let second = await run(rest)
+        return (second, second == .succeeded ? failure : nil)
+    }
+
     public static func partialURL(for outputURL: URL) -> URL {
         outputURL.deletingLastPathComponent().appendingPathComponent(".\(outputURL.lastPathComponent).partial")
     }
@@ -224,6 +249,7 @@ public struct DumpRunner: Sendable {
                         input: RestoreInput, from fileURL: URL, options: RestoreOptions,
                         cancellation: Cancellation = Cancellation()) async -> Outcome {
         let client = DumpClient(engine: engine, version: await version(binaryPath: binaryPath))
+        guard DumpTool.canVerify(client: client, connection: connection) else { return .failed(.cannotVerifyServer) }
         let tool = Process()
         tool.executableURL = URL(fileURLWithPath: binaryPath)
         tool.arguments = RestoreTool.arguments(client: client, connection: connection, input: input,

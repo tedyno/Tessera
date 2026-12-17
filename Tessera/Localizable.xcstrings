@@ -8767,6 +8767,39 @@
           }
         }
       }
+    },
+    "Compare These Two Schemas": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Porovnat tato dvě schémata"
+          }
+        }
+      }
+    },
+    "Stored routines and events are missing: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chybí uložené procedury a události: %@"
+          }
+        }
+      }
+    },
+    "Through an SSH tunnel, this tool can't check the server's certificate as the connection's TLS mode asks for. A less strict TLS mode in the connection's settings makes it possible.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Přes SSH tunel tento nástroj neumí ověřit certifikát serveru tak, jak to žádá režim TLS připojení. Umožní to méně přísný režim TLS v nastavení připojení."
+          }
+        }
+      }
     }
   },
   "version": "1.0"

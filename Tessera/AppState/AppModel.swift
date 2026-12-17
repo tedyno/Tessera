@@ -204,21 +204,11 @@ final class AppModel {
         let base = tables.first ?? schemas.first ?? context.database
         let url = ExportSettings.directory.appendingPathComponent(
             ExportSettings.fileName(base: base, extension: gzip ? "sql.gz" : "sql"))
-        func run(routines: Bool) async -> DumpRunner.Outcome {
-            let options = DumpOptions(schemas: schemas, tables: tables, includeStructure: structure,
-                                      includeData: data, gzip: gzip, includeRoutines: routines)
-            return await dumpRunner.dump(engine: context.kind, binaryPath: binary,
-                                         connection: context.connection(), options: options, to: url)
-        }
-        // Routines take privileges a read-only account rarely has; the tables are still
-        // worth having, as long as the caller learns what is missing.
-        let triesRoutines = context.kind != .postgres && structure && tables.isEmpty
-        var outcome = await run(routines: triesRoutines)
-        var note: String?
-        if triesRoutines, case .failed(let failure) = outcome {
-            outcome = await run(routines: false)
-            note = "Stored routines and events are not included: \(failure.message)"
-        }
+        let (outcome, missing) = await dumpRunner.dumpWithRoutinesIfAllowed(
+            engine: context.kind, binaryPath: binary, connection: context.connection(),
+            options: DumpOptions(schemas: schemas, tables: tables, includeStructure: structure,
+                                 includeData: data, gzip: gzip, includeRoutines: true), to: url)
+        let note = missing.map { "Stored routines and events are not included: \($0.message)" }
         if case .failed(let failure) = outcome { throw MCPToolError(failure.message) }
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
         return MCPExportResult(path: url.path, bytes: size, note: note)

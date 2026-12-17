@@ -151,4 +151,19 @@ final class DumpToolTests: XCTestCase {
         XCTAssertTrue(arguments(.mysql, DumpOptions(includeRoutines: true)).contains("--routines"))
         XCTAssertFalse(arguments(.mysql, DumpOptions()).contains("--routines"))
     }
+
+    /// The MySQL clients would look for 127.0.0.1 in the certificate.
+    func testTunnelledServerThatCannotBeVerified() {
+        func can(_ client: DumpClient, _ tls: TLSMode, serverName: String? = "db.example") -> Bool {
+            DumpTool.canVerify(client: client, connection: DumpConnection(
+                host: "127.0.0.1", port: 50000, serverName: serverName, user: "u", database: "db", tls: tls))
+        }
+        XCTAssertFalse(can(.mysql, .verifyFull))
+        XCTAssertFalse(can(.mariadb, .verifyFull))
+        XCTAssertFalse(can(.mariadb, .verifyCA))
+        XCTAssertTrue(can(.mysql, .verifyCA))
+        XCTAssertTrue(can(.mariadb, .require))
+        XCTAssertTrue(can(.postgres, .verifyFull))
+        XCTAssertTrue(can(.mysql, .verifyFull, serverName: nil))
+    }
 }

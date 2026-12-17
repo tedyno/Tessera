@@ -203,6 +203,17 @@ public enum DumpTool {
         ["--host=\(connection.serverName)", "--port=\(connection.port)", "--username=\(connection.user)", "--no-password"]
     }
 
+    /// Whether the tool can check the server the way the connection asks for. Through a
+    /// tunnel the MySQL clients would look for 127.0.0.1 in its certificate, and can't be
+    /// told otherwise; MariaDB's always looks for the name.
+    public static func canVerify(client: DumpClient, connection: DumpConnection) -> Bool {
+        guard connection.serverName != connection.host else { return true }
+        return switch (client, connection.tls) {
+        case (.mysql, .verifyFull), (.mariadb, .verifyFull), (.mariadb, .verifyCA): false
+        default: true
+        }
+    }
+
     /// Without `--protocol`, a host of `localhost` makes the client ignore the port and
     /// use the local socket — a different server whenever the profile's one runs in a
     /// container.
