@@ -250,9 +250,13 @@ struct MCPActivityIndicator: View {
                         }
                     }
                     .lineLimit(1)
-                    .frame(maxWidth: 340, alignment: .trailing)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    // Stands out only while something is going on.
+                    .background(highlight(entry), in: Capsule())
+                    .frame(maxWidth: 420, alignment: .trailing)
                 } else {
-                    Label("MCP Activity", systemImage: "sparkles").labelStyle(.iconOnly)
+                    Label { Text(verbatim: "MCP") } icon: { Image(systemName: "sparkles") }
                 }
             }
             .buttonStyle(.borderless)
@@ -264,6 +268,14 @@ struct MCPActivityIndicator: View {
                 try? await Task.sleep(for: .seconds(8))
                 if !Task.isCancelled { faded = entry.id }
             }
+        }
+    }
+
+    private func highlight(_ entry: MCPActivity) -> Color {
+        switch entry.state {
+        case .awaitingApproval: .orange.opacity(0.3)
+        case .running: .accentColor.opacity(0.25)
+        case .ended: .clear
         }
     }
 }
