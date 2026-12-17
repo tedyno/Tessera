@@ -316,7 +316,7 @@ struct MySQLSchemaReader {
                 if check.text(3) == "Column" {
                     columnChecks[check.text(1).lowercased()] = check.text(2)
                 } else {
-                    let clause = check.text(2)
+                    let clause = isMariaDB ? check.text(2) : Self.catalogExpression(check.text(2))
                     constraints.append(.init(kind: .check, name: check.text(1),
                                              definition: "CHECK \(clause.hasPrefix("(") ? clause : "(\(clause))")"))
                 }
@@ -353,6 +353,29 @@ struct MySQLSchemaReader {
         return description
     }
 
+    /// An expression as MySQL's catalog holds it, made SQL again: string literals come
+    /// escaped (`_utf8mb4\'new\'`), and checks are encoded as UTF-8 twice, so that each
+    /// byte of `ů` reads as a character of its own. Text that isn't like that is left alone.
+    static func catalogExpression(_ text: String) -> String {
+        let bytes = text.unicodeScalars.compactMap { UInt8(exactly: $0.value) }
+        let decoded = bytes.count == text.unicodeScalars.count ? String(validating: bytes, as: UTF8.self) ?? text : text
+        guard let quote = decoded.firstIndex(of: "'"), quote > decoded.startIndex,
+              decoded[decoded.index(before: quote)] == "\\" else { return decoded }
+        var result = "", isEscaped = false
+        for character in decoded {
+            if isEscaped {
+                if character != "'", character != "\\" { result.append("\\") }
+                result.append(character)
+                isEscaped = false
+            } else if character == "\\" {
+                isEscaped = true
+            } else {
+                result.append(character)
+            }
+        }
+        return isEscaped ? result + "\\" : result
+    }
+
     /// Rows sharing the value of a column, in the order the first of each came.
     private static func grouped(_ rows: [[Cell]], by column: Int) -> [(key: String, rows: [[Cell]])] {
         var groups: [(key: String, rows: [[Cell]])] = []
@@ -369,7 +392,7 @@ struct MySQLSchemaReader {
     private static func indexBody(_ parts: [[Cell]]) -> String {
         let quote = DatabaseKind.mysql.dialect.quote
         let keys = parts.map { part -> String in
-            var key = part.optional(3).map(quote) ?? "(\(part.text(7)))"
+            var key = part.optional(3).map(quote) ?? "(\(catalogExpression(part.text(7))))"
             if let length = part.optional(4) { key += "(\(length))" }
             return key + (part.text(5) == "D" ? " DESC" : "")
         }
@@ -397,12 +420,14 @@ struct MySQLSchemaReader {
         let isNullable = row.text(3) == "YES"
         var supply: SchemaDescription.Column.Supply?
         if let expression = row.optional(7), !expression.isEmpty {
-            supply = .generated(expression: withoutOuterParentheses(expression), isStored: !extra.contains("virtual"))
+            supply = .generated(expression: withoutOuterParentheses(isMariaDB ? expression : catalogExpression(expression)),
+                                isStored: !extra.contains("virtual"))
         } else if extra.contains("auto_increment") {
             supply = .autoIncrement
         }
         var type = canonicalType(row.text(2))
         var check = check
+        let isExpression = extra.contains("default_generated")
         // MariaDB's JSON is text with a check.
         if type == "longtext", check?.lowercased().hasPrefix("json_valid(") == true {
             type = "json"
@@ -412,8 +437,9 @@ struct MySQLSchemaReader {
         let onUpdate = extra.range(of: "on update ").map { canonicalTimestamp(String(extra[$0.upperBound...])) }
         return .init(
             name: row.text(1), type: type, isNullable: isNullable,
-            defaultValue: supply == nil ? canonicalDefault(row.optional(4), type: type, isExpression: extra.contains("default_generated"),
-                                                          isMariaDB: isMariaDB) : nil,
+            defaultValue: supply == nil ? canonicalDefault(
+                isExpression && !isMariaDB ? row.optional(4).map(catalogExpression) : row.optional(4),
+                type: type, isExpression: isExpression, isMariaDB: isMariaDB) : nil,
             supply: supply,
             // Going by the table's own is the rule, so only an exception is worth a word.
             collation: type == "json" || collation == tableCollation ? nil : collation,

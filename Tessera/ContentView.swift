@@ -30,9 +30,11 @@ struct ContentView: View {
                        comparison: ComparisonActions(
                         options: { app.comparisonOptions(with: $0) },
                         choose: { app.chooseForComparison($0, isSource: $1, in: $2) },
-                        swap: { app.swapComparison(in: $0) },
+                        turn: { app.turnComparison(in: $0) },
                         compare: { app.compareSchemas(in: $0) },
-                        openScript: { app.openComparisonScript(in: $0, objects: $1) }),
+                        openScript: { app.openComparisonScript(in: $0) },
+                        saveScript: { app.saveComparisonScript(in: $0) },
+                        edit: { app.editConnection(profileID: $0) }),
                        mcp: MCPActivitySource(
                         audit: app.mcpAudit,
                         approvals: app.mcpApprovals,

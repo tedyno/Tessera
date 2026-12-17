@@ -77,7 +77,7 @@ struct PaneView: View {
                                },
                                onRefresh: { Task { await model.refreshDiagram(tab) } })
             } else if tab.kind == .comparison, let model = tab.comparison {
-                SchemaComparisonView(tab: tab, model: model, connections: connectionOptions, actions: comparison)
+                SchemaComparisonView(tab: tab, model: model, actions: comparison, isFocused: isFocused)
             } else if tab.kind == .mcpActivity {
                 MCPActivityView(tab: tab, source: mcp)
             } else {
@@ -217,6 +217,12 @@ struct PaneView: View {
 
     private func editorToolbar(_ tab: QueryTab) -> some View {
         TabToolbar(name: tab.title, systemImage: tab.kind.icon) {
+            if let origin = model.tabs.first(where: { $0.id == tab.comparisonTabID }) {
+                Button { model.activate(origin) } label: {
+                    Label("Back to Comparison", systemImage: "chevron.left")
+                }
+                .buttonStyle(.glassPill)
+            }
             connectionPicker(tab)
             Button { model.activate(tab); onRun() } label: {
                 let editing = tab.hasEdits

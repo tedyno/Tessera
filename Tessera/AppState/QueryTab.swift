@@ -112,6 +112,8 @@ final class QueryTab: Identifiable {
     var diagram: DiagramModel?
     /// Only used when `kind == .comparison`.
     var comparison: SchemaComparisonModel?
+    /// The comparison a console's script came from, to get back to.
+    var comparisonTabID: UUID?
     /// Data-view source table and paging state (only used when `kind == .data`).
     var dataSchema: String?
     var dataTable: String?

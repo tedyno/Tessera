@@ -188,6 +188,28 @@ final class SchemaComparisonTests: XCTestCase {
         XCTAssertTrue(text.contains("CREATE TABLE \"public\".\"b\""))
     }
 
+    func testReversedScriptChangesTheOtherSide() {
+        let old = table("t"), new = table("t", [.init(name: "id", type: "integer"), .init(name: "extra", type: "text")])
+        let comparison = compare([old, table("a")], [new, table("b")])
+        XCTAssertEqual(SQLScript.statements(in: script(comparison, objects: [comparison.objects[2].id]), syntax: .postgres), [])
+
+        let reversed = comparison.reversed()
+        XCTAssertEqual(reversed, compare([new, table("b")], [old, table("a")]))
+        let text = script(reversed)
+        XCTAssertTrue(text.contains("ADD COLUMN \"extra\""), text)
+        XCTAssertTrue(text.contains("CREATE TABLE \"public\".\"b\""), text)
+        XCTAssertTrue(text.contains("-- DROP TABLE \"public\".\"a\""), text)
+    }
+
+    /// The sides may spell a name differently, and an object is picked by its id.
+    func testReversingKeepsTheIDs() {
+        let comparison = compare([table("Orders", schema: nil)],
+                                 [table("orders", schema: nil, [.init(name: "id", type: "bigint")])], engine: .mysql)
+        XCTAssertEqual(comparison.objects.count, 1)
+        XCTAssertEqual(comparison.reversed().objects.map(\.id), comparison.objects.map(\.id))
+        XCTAssertEqual(SchemaSyncScript.tablesToPrint(for: comparison.reversed(), objects: [comparison.objects[0].id]), ["orders"])
+    }
+
     func testEnumValuesAreAddedInPlaceBeforeTheTransaction() {
         func describe(_ labels: [String]) -> SchemaDescription {
             SchemaDescription(engine: .postgres, schemas: ["public"], enums: [.init(name: .init(schema: "public", name: "mood"), labels: labels)])

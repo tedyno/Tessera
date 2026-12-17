@@ -599,6 +599,7 @@ final class AppModel {
                 tab.comparison = SchemaComparisonModel(
                     sourceID: session?.id,
                     targetID: saved.comparisonTarget.flatMap { connections.profile(id: $0)?.id })
+                tab.comparison?.surroundings = comparisonSurroundings
                 console.tabs.append(tab)
                 restored.append(tab)
             case .mcpActivity:
@@ -680,8 +681,19 @@ final class AppModel {
     /// Connections offered in a tab's connection picker, each with its organizer
     /// breadcrumb so the picker can rank by proximity.
     var connectionOptions: [ConnectionOption] {
-        connections.profiles.map {
+        withServers(connections.profiles.map {
             ConnectionOption(id: $0.id, name: $0.name, path: connections.path(forProfile: $0.id))
+        })
+    }
+
+    /// Adds the server to options that have the same name in the same folder.
+    private func withServers(_ options: [ConnectionOption]) -> [ConnectionOption] {
+        let counts = Dictionary(grouping: options) { $0.path + [$0.name] }.mapValues(\.count)
+        return options.map { option in
+            guard counts[option.path + [option.name], default: 0] > 1, let profile = connections.profile(id: option.id) else { return option }
+            var option = option
+            option.server = profile.kind == .sqlite ? profile.database : "\(profile.host):\(profile.port)/\(profile.database)"
+            return option
         }
     }
 
@@ -1201,43 +1213,66 @@ final class AppModel {
 
     /// Opens a comparison that starts from a connection, or from the one in use.
     /// With both sides given it compares right away.
-    func openComparison(profileID: UUID? = nil, with targetID: UUID? = nil) {
+    func openComparison(profileID: UUID? = nil, with otherID: UUID? = nil) {
         let candidate = profileID ?? console.currentProfileID
-        let profile = candidate.flatMap { connections.profile(id: $0) }.flatMap { $0.kind.isKeyValue ? nil : $0 }
-        let tab = console.openComparison(source: profile?.id, target: targetID,
-                                         session: profile.map { ensureSession(profile: $0) })
-        if targetID != nil { compareSchemas(in: tab) }
+        let first = candidate.flatMap { connections.profile(id: $0) }.flatMap { $0.kind.isKeyValue ? nil : $0.id }
+        let tab = console.openComparison(source: first, target: otherID, session: first
+            .flatMap { connections.profile(id: $0) }.map { ensureSession(profile: $0) })
+        tab.comparison?.surroundings = comparisonSurroundings
+        if otherID != nil { compareSchemas(in: tab) }
     }
 
-    /// The connections the source can be compared with, or any SQL one while it's unchosen.
-    func comparisonOptions(with other: UUID?) -> [ConnectionOption] {
-        let kind = other.flatMap { connections.profile(id: $0)?.kind }
-        return connections.profiles.filter { profile in
-            profile.id != other && (kind.map { profile.kind.isComparable(with: $0) } ?? !profile.kind.isKeyValue)
-        }.map { ConnectionOption(id: $0.id, name: $0.name, path: connections.path(forProfile: $0.id)) }
+    private var comparisonSurroundings: SchemaComparisonModel.Surroundings {
+        .init(connection: { [weak self] in self?.comparedConnection($0) },
+              connect: { [weak self] in
+                  guard let self else { throw CancellationError() }
+                  return try await self.comparisonSession($0)
+              })
     }
 
-    /// Chooses a side of a comparison. The tab belongs to its source.
-    func chooseForComparison(_ profileID: UUID, isSource: Bool, in tab: QueryTab) {
-        guard let comparison = tab.comparison, let profile = connections.profile(id: profileID) else { return }
-        tab.stop()
-        if isSource {
-            comparison.sourceID = profileID
-            bind(tab, to: profile)
-            // What was chosen against another engine no longer fits.
-            if let target = comparison.targetID.flatMap({ connections.profile(id: $0) }),
-               target.id == profileID || !target.kind.isComparable(with: profile.kind) {
-                comparison.targetID = nil
-            }
-        } else {
-            comparison.targetID = profileID
+    private func comparedConnection(_ id: UUID) -> ComparedConnection? {
+        connections.profile(id: id).map { profile in
+            ComparedConnection(
+                id: id, name: profile.name, path: connections.path(forProfile: id), host: profile.host, port: profile.port,
+                database: profile.kind == .sqlite ? (profile.database as NSString).lastPathComponent : profile.database,
+                isReadOnly: profile.isReadOnly, color: profile.color,
+                server: console.session(for: id)?.serverVersion.map { "\(profile.kind.displayName) \($0)" })
         }
     }
 
-    func swapComparison(in tab: QueryTab) {
-        guard let comparison = tab.comparison else { return }
+    /// The connections one side can be compared with, or any SQL one while it's unchosen.
+    func comparisonOptions(with other: UUID?) -> [ConnectionOption] {
+        let otherProfile = other.flatMap { connections.profile(id: $0) }
+        return withServers(connections.profiles.filter { profile in
+            profile.id != other && (otherProfile.map { profile.kind.isComparable(with: $0.kind) } ?? !profile.kind.isKeyValue)
+        }.map { profile in
+            ConnectionOption(id: profile.id, name: profile.name, path: connections.path(forProfile: profile.id),
+                             color: profile.color,
+                             isReadOnly: profile.isReadOnly,
+                             isNamesake: profile.name == otherProfile?.name)
+        })
+    }
+
+    /// Chooses a side of a comparison, and compares once there are two.
+    func chooseForComparison(_ profileID: UUID, isSource: Bool, in tab: QueryTab) {
+        guard let comparison = tab.comparison, let profile = connections.profile(id: profileID) else { return }
+        var other = isSource ? comparison.targetID : comparison.sourceID
+        // What was chosen against another engine no longer fits.
+        if let kind = other.flatMap({ connections.profile(id: $0)?.kind }), other == profileID || !kind.isComparable(with: profile.kind) {
+            other = nil
+        }
         tab.stop()
-        comparison.swap()
+        let pair: (UUID?, UUID?) = isSource || other == nil ? (profileID, other) : (other, profileID)
+        (comparison.sourceID, comparison.targetID) = pair
+        if let source = pair.0.flatMap({ connections.profile(id: $0) }) { bind(tab, to: source) }
+        compareSchemas(in: tab, restarting: true)
+    }
+
+    /// Swaps the sides of a comparison; with a script in the making, which of them it changes.
+    func turnComparison(in tab: QueryTab) {
+        guard let comparison = tab.comparison, !tab.isRunning else { return }
+        guard comparison.changing == nil else { return comparison.turnScript() }
+        comparison.swapSides()
         if let source = comparison.sourceID.flatMap({ connections.profile(id: $0) }) { bind(tab, to: source) }
     }
 
@@ -1248,32 +1283,49 @@ final class AppModel {
         if console.activeTabID == tab.id { console.selectSession(session) }
     }
 
-    func compareSchemas(in tab: QueryTab) {
-        guard let comparison = tab.comparison, comparison.isReadyToCompare, !tab.isRunning else { return }
-        tab.isRunning = true
+    func compareSchemas(in tab: QueryTab, restarting: Bool = false) {
+        guard let comparison = tab.comparison, comparison.isReadyToCompare, restarting || !tab.isRunning else { return }
+        let earlier = tab.task
         tab.task = Task {
-            await comparison.compare { try await self.comparisonSession($0) }
+            await earlier?.value
+            guard !Task.isCancelled else { return }
+            tab.isRunning = true
+            await comparison.compare()
             tab.isRunning = false
         }
     }
 
-    /// Opens the script that makes the target match as a console on the target. Running
-    /// it is up to the user.
-    func openComparisonScript(in tab: QueryTab, objects: Set<String>? = nil) {
-        guard let comparison = tab.comparison, !tab.isRunning,
-              let source = comparison.sourceID.flatMap({ connections.profile(id: $0) }),
-              let target = comparison.targetID.flatMap({ connections.profile(id: $0) }) else { return }
-        tab.isRunning = true
-        tab.task = Task {
-            let script = await comparison.script(objects: objects, sourceName: ensureSession(profile: source).pathLabel,
-                                                 targetName: ensureSession(profile: target).pathLabel) {
-                try await self.comparisonSession($0)
-            }
-            tab.isRunning = false
-            guard let script else { return }
-            console.addTab(boundTo: ensureSession(profile: target))
-            console.activeTab?.sql = script
+    /// Opens the script of a comparison as a console on the side it changes. Running it is
+    /// up to the user.
+    func openComparisonScript(in tab: QueryTab) {
+        guard let comparison = tab.comparison, let script = comparison.script, !comparison.isWriting,
+              let direction = comparison.direction,
+              let changed = comparison.changedID.flatMap({ connections.profile(id: $0) }) else { return }
+        console.addTab(boundTo: ensureSession(profile: changed))
+        guard let opened = console.activeTab, opened !== tab else { return }
+        opened.title = String(localized: "Script: \(direction.model) → \(direction.changed)")
+        opened.sql = script.text
+        opened.comparisonTabID = tab.id
+    }
+
+    func saveComparisonScript(in tab: QueryTab) {
+        guard let comparison = tab.comparison, let script = comparison.script, !comparison.isWriting,
+              let direction = comparison.direction else { return }
+        let panel = NSSavePanel()
+        panel.directoryURL = ExportSettings.directory
+        panel.nameFieldStringValue = ExportSettings.fileName(
+            base: "\(direction.model)_\(direction.changed)", extension: "sql")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try script.text.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            NSAlert(error: error).runModal()
         }
+    }
+
+    func editConnection(profileID: UUID) {
+        guard let node = connections.organizer.refs(toProfile: profileID).first else { return }
+        editConnection(nodeID: node.id)
     }
 
     private func comparisonSession(_ profileID: UUID) async throws -> ConnectionSession {

@@ -94,13 +94,27 @@ struct CreateTableText {
     }
 }
 
-/// SQL as SQLite keeps it is the text somebody typed, so equal definitions may differ in
-/// case, spacing, comments and quoting.
+/// Equal definitions may read differently: SQLite keeps the text somebody typed, with its
+/// own case, spacing, comments and quoting, and the other servers print some expressions
+/// another way once they have been through a dump or a script.
 enum SQLCanonicalText {
     static func isSame(_ left: String?, _ right: String?, engine: DatabaseKind) -> Bool {
         if left == right { return true }
-        guard engine == .sqlite, let left, let right else { return false }
-        return canonical(left) == canonical(right)
+        guard let left, let right else { return false }
+        return key(left, engine: engine) == key(right, engine: engine)
+    }
+
+    /// Equal for definitions that mean the same.
+    static func key(_ sql: String, engine: DatabaseKind) -> [String] {
+        switch engine {
+        case .sqlite: return canonical(sql)
+        // Taking the text apart is only worth it where there is something to even out.
+        case .postgres where sql.contains("ARRAY["): return castingEachElement(tokens(sql, syntax: engine.dialect.syntax))
+        case .mysql, .mariadb:
+            guard sql.contains("-") || sql.contains("'") else { return [sql] }
+            return withoutNoise(tokens(sql, syntax: engine.dialect.syntax))
+        default: return [sql]
+        }
     }
 
     static func canonical(_ sql: String) -> [String] {
@@ -111,5 +125,62 @@ enum SQLCanonicalText {
             default: source.text(token.range)
             }
         }
+    }
+
+    private static func tokens(_ sql: String, syntax: SQLSyntax) -> [String] {
+        let source = SQLTokens(sql, syntax: syntax)
+        return source.code().map { source.text($0.range) }
+    }
+
+    /// `x IN ('a', 'b')` on a varchar prints as `(ARRAY['a', 'b'])::text[]`, and when that is
+    /// read back as `ARRAY['a'::text, 'b'::text]`, so a copy never matched its original.
+    private static func castingEachElement(_ tokens: [String]) -> [String] {
+        var result: [String] = [], index = 0
+        while index < tokens.count {
+            guard tokens[index...].starts(with: ["(", "ARRAY", "["]), let cast = arrayCast(tokens, at: index) else {
+                result.append(tokens[index])
+                index += 1
+                continue
+            }
+            result += ["ARRAY", "["]
+            result += cast.elements.map { ["("] + $0 + [")"] + cast.type }.joined(separator: [","])
+            result.append("]")
+            index = cast.end
+        }
+        return result
+    }
+
+    /// `(ARRAY[…])::type[]`: the elements, the `::type`, and where it ends.
+    private static func arrayCast(_ tokens: [String], at start: Int) -> (elements: [[String]], type: [String], end: Int)? {
+        var elements: [[String]] = [[]], depth = 0, index = start + 3
+        while index < tokens.count {
+            let token = tokens[index]
+            if depth == 0, token == "]" { break }
+            if token == "(" || token == "[" { depth += 1 }
+            if token == ")" || token == "]" { depth -= 1 }
+            if depth == 0, token == "," { elements.append([]) } else { elements[elements.count - 1].append(token) }
+            index += 1
+        }
+        guard index + 2 < tokens.count, tokens[index + 1] == ")", tokens[index + 2].hasPrefix(":"),
+              let bracket = tokens[(index + 2)...].firstIndex(of: "["), bracket + 1 < tokens.count, tokens[bracket + 1] == "]",
+              !tokens[(index + 2)..<bracket].contains(where: { [")", ",", "("].contains($0) }) else { return nil }
+        return (elements, Array(tokens[(index + 2)..<bracket]), bracket + 2)
+    }
+
+    /// MySQL prints `-9` as `-(9)` every other time, and a string with the character set of
+    /// the client that happened to write it.
+    private static func withoutNoise(_ tokens: [String]) -> [String] {
+        var result: [String] = []
+        for (index, token) in tokens.enumerated() {
+            let next = index + 1 < tokens.count ? tokens[index + 1] : ""
+            if next.hasPrefix("'"), ["_utf8mb4", "_utf8mb3", "_utf8"].contains(token.lowercased()) { continue }
+            if token == ")", result.count > 2, result[result.count - 2] == "(", result[result.count - 3] == "-",
+               result[result.count - 1].first?.isNumber ?? false {
+                result.remove(at: result.count - 2)
+                continue
+            }
+            result.append(token)
+        }
+        return result
     }
 }

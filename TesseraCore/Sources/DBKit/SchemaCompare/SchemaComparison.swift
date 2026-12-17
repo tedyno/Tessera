@@ -2,7 +2,17 @@ import Foundation
 
 /// What it would take to turn `target` into `source`.
 public struct SchemaComparison: Sendable, Equatable {
-    public enum Change: Sendable, Hashable { case onlyInSource, onlyInTarget, different }
+    public enum Change: Sendable, Hashable {
+        case onlyInSource, onlyInTarget, different
+
+        var reversed: Change {
+            switch self {
+            case .onlyInSource: .onlyInTarget
+            case .onlyInTarget: .onlyInSource
+            case .different: .different
+            }
+        }
+    }
 
     public enum ObjectKind: Sendable, Hashable { case table, foreignTable, view, materializedView, enumType, sequence }
 
@@ -65,12 +75,20 @@ public struct SchemaComparison: Sendable, Equatable {
         }
     }
 
+    public struct Identical: Sendable, Equatable, Identifiable {
+        public var kind: ObjectKind
+        public var name: SchemaDescription.ObjectName
+
+        public var id: String { "\(kind)|\(name.schema ?? "")|\(name.name)" }
+    }
+
     public var source: SchemaDescription
     public var target: SchemaDescription
     /// Only what differs, tables first, by name.
     public var objects: [Object]
-    /// How many objects both sides have alike.
-    public var identicalCount: Int
+    /// What both sides have alike.
+    public var identical: [Identical]
+    public var identicalCount: Int { identical.count }
 
     /// `ignoringNames` leaves out indexes and constraints that differ in name alone.
     public init(source: SchemaDescription, target: SchemaDescription, ignoringNames: Bool = false) {
@@ -78,7 +96,7 @@ public struct SchemaComparison: Sendable, Equatable {
         self.target = target
         let engine = source.engine
         var objects: [Object] = []
-        var identical = 0
+        var identical: [Identical] = []
 
         func name(_ name: SchemaDescription.ObjectName) -> [String] { [name.schema ?? "", name.name] }
         func lowercased(_ name: SchemaDescription.ObjectName) -> [String] { [name.schema ?? "", name.name.lowercased()] }
@@ -88,13 +106,19 @@ public struct SchemaComparison: Sendable, Equatable {
         for (left, right) in Self.paired(source.tables, target.tables,
                                          by: [{ name($0.name) }] + (foldsCase ? [{ lowercased($0.name) }] : [])) {
             let items = left.flatMap { left in right.map { Self.items(left, $0, engine: engine, ignoringNames: ignoringNames) } }
-            if items?.isEmpty == true { identical += 1; continue }
             guard let table = left ?? right else { continue }
+            if items?.isEmpty == true {
+                identical.append(Identical(kind: Self.kind(of: table), name: table.name))
+                continue
+            }
             objects.append(Object(kind: Self.kind(of: table), name: table.name, change: Self.change(left, right),
                                   items: items ?? [], pair: .table(source: left, target: right)))
         }
         for (left, right) in Self.paired(source.enums, target.enums, by: [{ name($0.name) }]) {
-            if let left, let right, left == right { identical += 1; continue }
+            if let left, let right, left == right {
+                identical.append(Identical(kind: .enumType, name: left.name))
+                continue
+            }
             guard let type = left ?? right else { continue }
             let items = left.flatMap { left in right.map { right in
                 [Item(kind: .definition, name: "", change: .different, source: Self.list(left.labels),
@@ -104,7 +128,10 @@ public struct SchemaComparison: Sendable, Equatable {
                                   items: items ?? [], pair: .enumType(source: left, target: right)))
         }
         for (left, right) in Self.paired(source.sequences, target.sequences, by: [{ name($0.name) }]) {
-            if let left, let right, left == right { identical += 1; continue }
+            if let left, let right, left == right {
+                identical.append(Identical(kind: .sequence, name: left.name))
+                continue
+            }
             guard let sequence = left ?? right else { continue }
             let items = left.flatMap { left in right.map { right in
                 [Item(kind: .definition, name: "", change: .different, source: left.definition, target: right.definition)]
@@ -120,10 +147,11 @@ public struct SchemaComparison: Sendable, Equatable {
             case .sequence: 3
             }
         }
-        self.objects = objects.sorted {
-            (rank($0.kind), $0.name.schema ?? "", $0.name.name) < (rank($1.kind), $1.name.schema ?? "", $1.name.name)
+        func precedes(_ left: (ObjectKind, SchemaDescription.ObjectName), _ right: (ObjectKind, SchemaDescription.ObjectName)) -> Bool {
+            (rank(left.0), left.1.schema ?? "", left.1.name) < (rank(right.0), right.1.schema ?? "", right.1.name)
         }
-        identicalCount = identical
+        self.objects = objects.sorted { precedes(($0.kind, $0.name), ($1.kind, $1.name)) }
+        self.identical = identical.sorted { precedes(($0.kind, $0.name), ($1.kind, $1.name)) }
     }
 
     /// Whether the servers may word the same definition differently: they print it back in
@@ -134,6 +162,80 @@ public struct SchemaComparison: Sendable, Equatable {
         guard source.engine != .sqlite else { return false }
         return major(source.serverVersion) != major(target.serverVersion)
             || isMariaDB(source.serverVersion) != isMariaDB(target.serverVersion)
+    }
+
+    /// The same differences seen from the other side: what it would take to turn `source`
+    /// into `target`. Objects keep their `id`, so a choice made in one holds in the other.
+    public func reversed() -> SchemaComparison {
+        var result = self
+        (result.source, result.target) = (target, source)
+        result.objects = objects.map { object in
+            var object = object
+            object.change = object.change.reversed
+            object.items = object.items.map { item in
+                var item = item
+                item.change = item.change.reversed
+                (item.source, item.target) = (item.target, item.source)
+                return item
+            }
+            object.pair = switch object.pair {
+            case .table(let source, let target): .table(source: target, target: source)
+            case .enumType(let source, let target): .enumType(source: target, target: source)
+            case .sequence(let source, let target): .sequence(source: target, target: source)
+            }
+            return object
+        }
+        return result
+    }
+
+    /// The tables of the target that a foreign key ties to `object`. While they stand, it
+    /// can't be dropped.
+    public func dependents(of object: Object) -> [SchemaDescription.ObjectName] {
+        target.tables.filter { table in
+            table.name != object.name && table.constraints.contains {
+                Self.reference($0, of: table, engine: target.engine)?.points(to: object.name) ?? false
+            }
+        }.map(\.name)
+    }
+
+    /// What a foreign key ties to what, its names in lower case.
+    struct Reference {
+        var columns: [String]
+        var table: SchemaDescription.ObjectName
+        /// Empty when the definition leaves them out, which means the primary key.
+        var targets: [String]
+
+        func points(to name: SchemaDescription.ObjectName) -> Bool {
+            table.name == name.name.lowercased() && table.schema == name.schema?.lowercased()
+        }
+    }
+
+    /// The names in the first parentheses: a key's columns, in lower case.
+    static func columnNames(in definition: String, engine: DatabaseKind) -> [String] {
+        let code = SQLTokens(definition, syntax: engine.dialect.syntax).code()
+        guard let open = code.firstIndex(where: { $0.isSymbol("(") }) else { return [] }
+        return code[(open + 1)...].prefix { !$0.isSymbol(")") }.compactMap { $0.name?.lowercased() }
+    }
+
+    /// Nil for any other constraint.
+    static func reference(_ constraint: SchemaDescription.Constraint, of table: SchemaDescription.Table,
+                          engine: DatabaseKind) -> Reference? {
+        guard constraint.kind == .foreignKey else { return nil }
+        let code = SQLTokens(constraint.definition, syntax: engine.dialect.syntax).code()
+        guard let keyword = code.firstIndex(where: { $0.isWord("REFERENCES") }) else { return nil }
+        func list(_ tokens: ArraySlice<SQLCodeToken>) -> [String] {
+            guard let open = tokens.firstIndex(where: { $0.isSymbol("(") }) else { return [] }
+            return tokens[(open + 1)...].prefix { !$0.isSymbol(")") }.compactMap { $0.name?.lowercased() }
+        }
+        let path = code[(keyword + 1)...].prefix { $0.name != nil || $0.isSymbol(".") }.compactMap { $0.name?.lowercased() }
+        let after = code[(keyword + 1)...]
+        let hasTargets = after.first { $0.name == nil && !$0.isSymbol(".") }?.isSymbol("(") ?? false
+        // `REFERENCES t ON DELETE …`: only the name itself belongs to the table.
+        let name = hasTargets ? path : after.count > 1 && after.dropFirst().first?.isSymbol(".") == true ? Array(path.prefix(2)) : Array(path.prefix(1))
+        guard let last = name.last else { return nil }
+        return Reference(columns: list(code[..<keyword]),
+                         table: .init(schema: name.count > 1 ? name[0] : table.name.schema?.lowercased(), name: last),
+                         targets: hasTargets ? list(after) : [])
     }
 
     // MARK: Pairing
@@ -158,6 +260,43 @@ public struct SchemaComparison: Sendable, Equatable {
             + right.indices.filter { !isTaken[$0] }.map { (nil, right[$0]) }
     }
 
+    /// Two elements paired as one renamed, while one of the names belongs to something else
+    /// on the other side that is left without a counterpart: the name can't be given twice,
+    /// so then it is the name that decides.
+    private static func settlingNames<Element>(_ pairs: [(Element?, Element?)],
+                                               name: (Element) -> String?) -> [(Element?, Element?)] {
+        var pairs = pairs
+        func clash() -> (leftover: Int, pair: Int)? {
+            for leftover in pairs.indices where pairs[leftover].0 == nil || pairs[leftover].1 == nil {
+                guard let taken = (pairs[leftover].0 ?? pairs[leftover].1).flatMap(name) else { continue }
+                let pair = pairs.indices.first {
+                    guard let left = pairs[$0].0, let right = pairs[$0].1, name(left) != name(right) else { return false }
+                    return name(pairs[leftover].0 == nil ? left : right) == taken
+                }
+                if let pair { return (leftover, pair) }
+            }
+            return nil
+        }
+        while let (leftover, pair) = clash() {
+            let (left, right) = pairs[pair]
+            if pairs[leftover].0 == nil {
+                pairs[leftover].0 = left
+                pairs[pair] = (nil, right)
+            } else {
+                pairs[leftover].1 = right
+                pairs[pair] = (left, nil)
+            }
+        }
+        // What lost its counterpart may share its name with something that never had one.
+        for leftover in pairs.indices {
+            guard pairs[leftover].1 == nil, let taken = pairs[leftover].0.flatMap(name),
+                  let other = pairs.firstIndex(where: { $0.0 == nil && $0.1.flatMap(name) == taken }) else { continue }
+            pairs[leftover].1 = pairs[other].1
+            pairs[other].1 = nil
+        }
+        return pairs.filter { $0.0 != nil || $0.1 != nil }
+    }
+
     private static func change<Element>(_ left: Element?, _ right: Element?) -> Change {
         left == nil ? .onlyInTarget : right == nil ? .onlyInSource : .different
     }
@@ -177,11 +316,6 @@ public struct SchemaComparison: Sendable, Equatable {
 
     // MARK: Inside a table
 
-    /// The definition as a key: equal for texts that mean the same.
-    private static func key(_ definition: String, engine: DatabaseKind) -> [String] {
-        engine == .sqlite ? SQLCanonicalText.canonical(definition) : [definition]
-    }
-
     static func pairedColumns(_ source: SchemaDescription.Table, _ target: SchemaDescription.Table,
                               engine: DatabaseKind) -> [(SchemaDescription.Column?, SchemaDescription.Column?)] {
         paired(source.columns, target.columns, by: [{ engine == .postgres ? $0.name : $0.name.lowercased() }])
@@ -191,22 +325,23 @@ public struct SchemaComparison: Sendable, Equatable {
     /// names (`orders_ibfk_1`), so going by the name first would pair unrelated ones.
     static func pairedIndexes(_ source: SchemaDescription.Table, _ target: SchemaDescription.Table,
                               engine: DatabaseKind) -> [(SchemaDescription.Index?, SchemaDescription.Index?)] {
-        paired(source.indexes, target.indexes, by: [
-            { [$0.name] + key($0.definition, engine: engine) }, { key($0.definition, engine: engine) }, { [$0.name] },
-        ])
+        settlingNames(paired(source.indexes, target.indexes, by: [
+            { [$0.name] + SQLCanonicalText.key($0.definition, engine: engine) },
+            { SQLCanonicalText.key($0.definition, engine: engine) }, { [$0.name] },
+        ]), name: \.name)
     }
 
     static func pairedConstraints(_ source: SchemaDescription.Table, _ target: SchemaDescription.Table,
                                   engine: DatabaseKind) -> [(SchemaDescription.Constraint?, SchemaDescription.Constraint?)] {
         let kinds: [SchemaDescription.Constraint.Kind] = [.primaryKey, .unique, .foreignKey, .check, .exclusion]
         return kinds.flatMap { kind in
-            paired(source.constraints.filter { $0.kind == kind }, target.constraints.filter { $0.kind == kind }, by: [
-                { [$0.name ?? ""] + key($0.definition, engine: engine) }, { key($0.definition, engine: engine) },
+            settlingNames(paired(source.constraints.filter { $0.kind == kind }, target.constraints.filter { $0.kind == kind }, by: [
+                { [$0.name ?? ""] + SQLCanonicalText.key($0.definition, engine: engine) }, { SQLCanonicalText.key($0.definition, engine: engine) },
                 // A table has one primary key, and without a name a foreign key is known by its
                 // columns. Any other nameless constraint is nobody's counterpart.
                 { kind == .primaryKey ? [] : [$0.name ?? (kind == .foreignKey
                     ? $0.definition.components(separatedBy: " REFERENCES ")[0] : "\u{0}" + $0.definition)] },
-            ])
+            ]), name: \.name)
         }
     }
 

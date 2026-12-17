@@ -6,377 +6,239 @@ struct ComparisonActions {
     /// Connections that can be compared with the given one.
     var options: (UUID?) -> [ConnectionOption]
     var choose: (_ profileID: UUID, _ isSource: Bool, QueryTab) -> Void
-    var swap: (QueryTab) -> Void
+    /// Swaps the sides or, with a script in the making, turns the way it goes.
+    var turn: (QueryTab) -> Void
     var compare: (QueryTab) -> Void
-    /// The objects to write a script for, nil for all.
-    var openScript: (QueryTab, Set<String>?) -> Void
+    var openScript: (QueryTab) -> Void
+    var saveScript: (QueryTab) -> Void
+    var edit: (_ profileID: UUID) -> Void
 }
 
-/// Two connections' schemas side by side: what differs on the left, how on the right.
+/// Two connections' schemas beside each other and what differs between them. That is all
+/// there is to it unless a script is asked for, which first takes saying which side should
+/// change. Nothing here runs SQL that changes anything; the script ends up in a console for
+/// the user to run.
 struct SchemaComparisonView: View {
     let tab: QueryTab
     @Bindable var model: SchemaComparisonModel
-    var connections: [ConnectionOption]
     let actions: ComparisonActions
+    /// Whether keyboard shortcuts are meant for this pane.
+    var isFocused = true
 
-    @State private var picksSource = false
-    @State private var picksTarget = false
+    /// The side whose connection is being chosen.
+    @State private var choosing: ComparisonSide?
     @State private var isNarrow = false
 
     var body: some View {
         VStack(spacing: 0) {
-            toolbar
+            ComparisonHeader(tab: tab, model: model, actions: actions, choosing: $choosing,
+                             isNarrow: isNarrow)
+            notices
             Divider()
             content.frame(maxWidth: .infinity, maxHeight: .infinity)
+            if !isIdentical {
+                Divider()
+                ComparisonActionBar(tab: tab, model: model, actions: actions, isFocused: isFocused)
+            }
         }
-        .onGeometryChange(for: Bool.self) { $0.size.width < 900 } action: { isNarrow = $0 }
+        .onGeometryChange(for: Bool.self) { $0.size.width < 820 } action: { isNarrow = $0 }
+        // Looking at another object is done with the script out of the way.
+        .onChange(of: model.selectedID) { if model.selectedID != nil { model.isPreviewing = false } }
     }
 
-    // MARK: Toolbar
+    private var isIdentical: Bool { model.phase == .done && model.comparison?.objects.isEmpty == true }
 
-    private var toolbar: some View {
-        TabToolbar(name: tab.title, systemImage: QueryTab.Kind.comparison.icon) {
-            // First, so that a narrow window doesn't scroll it out of sight.
-            if tab.isRunning {
-                Button { tab.stop() } label: { Label("Stop", systemImage: "stop.fill") }
-                    .buttonStyle(.glassPill)
-            } else {
-                Button { actions.compare(tab) } label: { Label("Compare", systemImage: "play.fill") }
-                    .buttonStyle(.glassPillProminent)
-                    .disabled(!model.isReadyToCompare)
+    @ViewBuilder
+    private var notices: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if let titles = model.titles, titles.isNameShared, let target = model.target {
+                HStack(spacing: 6) {
+                    Text("Both connections have the same name, so they go by their server here.")
+                    Button("Rename…") { actions.edit(target.id) }.buttonStyle(.link)
+                }
             }
-            side(isSource: true, isPresented: $picksSource)
-            Button { actions.swap(tab) } label: {
-                Label("Swap Source and Target", systemImage: "arrow.left.arrow.right").labelStyle(.iconOnly)
-            }
-            .buttonStyle(.glassPill)
-            .disabled(model.sourceID == nil || model.targetID == nil || tab.isRunning)
-            .help("Swap Source and Target")
-            side(isSource: false, isPresented: $picksTarget)
-            if let comparison = model.comparison, !comparison.objects.isEmpty {
-                Button { actions.openScript(tab, nil) } label: { Label("Open Script", systemImage: "scroll") }
-                    .buttonStyle(.glassPill)
-                    .disabled(tab.isRunning)
-                    .help("Opens the SQL that makes the target match the source in a new tab, without running it")
-                Toggle("Ignore index and constraint names", isOn: $model.ignoresNames)
-                    .toggleStyle(.checkbox)
-                    .font(.caption)
-                    .fixedSize()
+            if let comparison = model.comparison, comparison.wordingMayDiffer, !comparison.objects.isEmpty {
+                Text("The servers run different versions (\(comparison.source.serverVersion) and \(comparison.target.serverVersion)), so some definitions may differ in wording only.")
             }
         }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, ComparisonMetrics.inset)
+        .padding(.bottom, hasNotice ? 8 : 0)
     }
 
-    private func side(isSource: Bool, isPresented: Binding<Bool>) -> some View {
-        let id = isSource ? model.sourceID : model.targetID
-        let chosen = connections.first { $0.id == id }
-        return HStack(spacing: 6) {
-            Text(isSource ? "Source" : "Target").font(.caption).foregroundStyle(.secondary)
-            Button { isPresented.wrappedValue = true } label: {
-                Label {
-                    if let chosen {
-                        // The same name can sit in several workspaces and folders, and
-                        // mixing them up here means a script for the wrong database.
-                        HStack(spacing: 4) {
-                            Text(verbatim: chosen.name)
-                            if !chosen.path.isEmpty {
-                                Text(verbatim: ConnectionPlace.shortened(chosen.path, limit: isNarrow ? 26 : 32)).foregroundStyle(.secondary)
-                            }
-                        }
-                    } else {
-                        Text("Choose…")
-                    }
-                } icon: { Image(systemName: "cylinder.split.1x2") }
-            }
-            .buttonStyle(.plain).fixedSize().controlSize(.small).pillChrome()
-            .help(chosen.map { Text(verbatim: ($0.path + [$0.name]).joined(separator: ConnectionPlace.separator)) }
-                  ?? Text(isSource ? "The connection whose schema is the model" : "The connection to bring in line with the source"))
-            .popover(isPresented: isPresented, arrowEdge: .bottom) {
-                ConnectionPickerPopover(
-                    // The source is free to be anything; the target has to go with it.
-                    options: actions.options(isSource ? nil : model.sourceID), currentID: id,
-                    isPresented: isPresented, onSelect: { actions.choose($0, isSource, tab) })
-            }
-        }
-        .fixedSize()
+    private var hasNotice: Bool {
+        model.titles?.isNameShared == true
+            || model.comparison.map { $0.wordingMayDiffer && !$0.objects.isEmpty } == true
     }
 
     // MARK: Content
 
     @ViewBuilder
     private var content: some View {
-        if case .reading = model.phase {
-            ProgressView("Reading both schemas…").controlSize(.small)
-        } else if case .failed(let message) = model.phase {
-            ContentUnavailableView {
-                Label("The schemas could not be compared", systemImage: "exclamationmark.triangle")
-            } description: {
-                Text(verbatim: message).textSelection(.enabled)
-            } actions: {
-                Button("Try Again") { actions.compare(tab) }
-            }
-        } else if let comparison = model.comparison {
-            VStack(spacing: 0) {
-                if let error = model.scriptError {
-                    notice(Text(verbatim: error), systemImage: "exclamationmark.triangle.fill", style: .red)
-                }
-                if comparison.wordingMayDiffer, !comparison.objects.isEmpty {
-                    notice(Text("The servers run different versions (\(comparison.source.serverVersion) and \(comparison.target.serverVersion)), so some definitions may differ in wording only."),
-                           systemImage: "info.circle", style: .secondary)
-                }
+        switch model.phase {
+        case .idle: introduction
+        case .reading: ProgressView()
+        case .failed: failure
+        case .done:
+            if let comparison = model.comparison {
                 if comparison.objects.isEmpty {
-                    ContentUnavailableView {
-                        Label("The schemas match", systemImage: "checkmark.circle")
-                    } description: {
-                        VStack(spacing: 4) {
-                            Text("^[\(comparison.identicalCount) object](inflect: true) compared.")
-                            Text(Self.scope)
-                        }
-                    }
+                    ComparisonIdentical(comparison: comparison, compare: { actions.compare(tab) })
                 } else {
-                    HStack(spacing: 0) {
-                        list(comparison).frame(width: isNarrow ? 220 : 300)
-                        Divider()
-                        VStack(spacing: 0) { detail }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                }
-            }
-        } else {
-            ContentUnavailableView {
-                Label("Compare two schemas", systemImage: QueryTab.Kind.comparison.icon)
-            } description: {
-                VStack(spacing: 4) {
-                    Text("Choose a source and a target, then press Compare. Both databases are only read.")
-                    Text(Self.scope)
+                    differences(comparison)
                 }
             }
         }
     }
 
-    private static let scope: LocalizedStringKey =
+    private var listWidth: CGFloat { isNarrow ? 250 : 300 }
+
+    private func differences(_ comparison: SchemaComparison) -> some View {
+        HStack(spacing: 0) {
+            ComparisonList(tab: tab, model: model, comparison: comparison, compare: { actions.compare(tab) })
+                .frame(width: listWidth)
+            Divider()
+            Group {
+                if model.isPreviewing {
+                    ComparisonScriptView(tab: tab, model: model, actions: actions)
+                } else if let object = model.selected, let titles = model.titles {
+                    ComparisonDetail(model: model, object: object, titles: titles, isNarrow: isNarrow)
+                        .id(object.id)
+                } else {
+                    Text("Select an object to see how it differs").foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var introduction: some View {
+        ContentUnavailableView {
+            Label("Compare two schemas", systemImage: QueryTab.Kind.comparison.icon)
+        } description: {
+            VStack(spacing: 4) {
+                Text(Self.scope)
+            }
+        }
+    }
+
+    static let scope: LocalizedStringKey =
         "Functions, triggers, privileges, comments, partitions and the order of columns are left out."
 
-    private func notice(_ text: Text, systemImage: String, style: some ShapeStyle) -> some View {
-        Label { text.textSelection(.enabled) } icon: { Image(systemName: systemImage) }
-            .font(.caption)
-            .foregroundStyle(style)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-    }
-
-    // MARK: List
-
-    private func list(_ comparison: SchemaComparison) -> some View {
-        let objects = model.visibleObjects
+    private var failure: some View {
+        let titles = model.titles
         return VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Filter", text: $model.filter).textFieldStyle(.plain)
+            if let message = model.sourceState.failure, let id = model.sourceID {
+                failure(of: titles?.first ?? "", message, id: id, side: .source)
             }
-            .padding(.horizontal, 12)
-            .frame(height: 32)
-            Divider()
-            List(selection: $model.selectedID) {
-                section("Different", .different, objects)
-                section("Only in source", .onlyInSource, objects)
-                section("Only in target", .onlyInTarget, objects)
-            }
-            .scrollContentBackground(.hidden)
-            .contextMenu(forSelectionType: String.self) { ids in
-                Button("Open Script for This Object") { actions.openScript(tab, ids) }
-                    .disabled(ids.isEmpty || tab.isRunning)
-            }
-            Divider()
-            Text("^[\(comparison.identicalCount) identical object](inflect: true)")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.vertical, 6)
-        }
-    }
-
-    @ViewBuilder
-    private func section(_ title: LocalizedStringKey, _ change: SchemaComparison.Change,
-                         _ objects: [SchemaComparison.Object]) -> some View {
-        let matching = objects.filter { $0.change == change }
-        if !matching.isEmpty {
-            Section {
-                ForEach(matching) { object in
-                    HStack(spacing: 7) {
-                        Image(systemName: object.kind.icon).foregroundStyle(.secondary).frame(width: 16)
-                        Text(verbatim: object.title).lineLimit(1).truncationMode(.middle)
-                        Spacer(minLength: 4)
-                        if !object.items.isEmpty {
-                            Text(verbatim: "\(object.items.count)").font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    .tag(object.id)
-                    .help(Text(verbatim: object.title))
-                }
-            } header: {
-                HStack {
-                    Text(title)
-                    Spacer()
-                    Text(verbatim: "\(matching.count)")
-                }
-                .foregroundStyle(change.tint)
+            if let message = model.targetState.failure, let id = model.targetID {
+                failure(of: titles?.second ?? "", message, id: id, side: .target)
             }
         }
     }
 
-    // MARK: Detail
-
-    @ViewBuilder
-    private var detail: some View {
-        if let object = model.selected {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: object.kind.icon).foregroundStyle(.secondary)
-                    Text(verbatim: object.title).font(.headline).textSelection(.enabled)
-                    Spacer()
-                    Button { actions.openScript(tab, [object.id]) } label: { Label("Script", systemImage: "scroll") }
-                        .buttonStyle(.glassPill)
-                        .disabled(tab.isRunning)
-                        .help("Open Script for This Object")
-                }
-                // Says once, and in sight while scrolling, which column is which.
-                if object.change == .different {
-                    HStack(spacing: ComparisonItemRow.gutter) {
-                        columnHeading("Source", model.sourceID)
-                        columnHeading("Target", model.targetID)
-                    }
-                }
+    private func failure(of name: String, _ message: String, id: UUID, side: ComparisonSide) -> some View {
+        ContentUnavailableView {
+            Label("The schema of \(name) could not be read", systemImage: "exclamationmark.triangle")
+        } description: {
+            Text(verbatim: message).textSelection(.enabled)
+        } actions: {
+            HStack {
+                Button("Try Again") { actions.compare(tab) }
+                Button("Edit Connection…") { actions.edit(id) }
+                Button("Choose Another Database…") { choosing = side }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if object.change == .different {
-                        // Lazy: a wide table can differ in hundreds of columns.
-                        LazyVStack(alignment: .leading, spacing: 12) {
-                            ForEach(object.items) { ComparisonItemRow(item: $0) }
-                        }
-                    } else {
-                        Text(object.change == .onlyInSource ? "Missing in the target" : "Missing in the source")
-                            .foregroundStyle(object.change.tint)
-                        DefinitionBox(text: object.outline.joined(separator: "\n"), tint: object.change.tint)
-                    }
-                }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .topLeading)
-            }
-            .id(object.id)
-        } else {
-            Text("Select an object to see how it differs").foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .buttonStyle(.glassPill)
+            .fixedSize()
         }
-    }
-
-    private func columnHeading(_ title: LocalizedStringKey, _ id: UUID?) -> some View {
-        let chosen = connections.first { $0.id == id }
-        return VStack(alignment: .leading, spacing: 1) {
-            HStack(spacing: 6) {
-                Text(title).fontWeight(.semibold)
-                if let chosen { Text(verbatim: chosen.name) }
-            }
-            .font(.callout)
-            if let path = chosen?.path, !path.isEmpty {
-                Text(verbatim: path.joined(separator: ConnectionPlace.separator))
-                    .font(.caption).foregroundStyle(.secondary)
-                    .help(path.joined(separator: ConnectionPlace.separator))
-            }
-        }
-        .lineLimit(1)
-        .truncationMode(.middle)
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
-/// One difference: what it is about, then both definitions beside each other.
-private struct ComparisonItemRow: View {
-    static let gutter: CGFloat = 8
-    let item: SchemaComparison.Item
+// MARK: - Identical
+
+private struct ComparisonIdentical: View {
+    let comparison: SchemaComparison
+    let compare: () -> Void
+    @State private var showsObjects = false
 
     var body: some View {
-        let diff = WordingDiff(source: item.source ?? "", target: item.target ?? "")
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Text(item.kind.title).foregroundStyle(.secondary)
-                if !item.name.isEmpty { Text(verbatim: item.name).fontWeight(.semibold).textSelection(.enabled) }
-                ForEach(item.facets, id: \.self) { facet in
-                    Text(facet.title)
-                        .font(.caption2)
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(Color.orange.opacity(0.18), in: Capsule())
-                }
-                if item.isRenamed {
-                    Text("Only the name differs").font(.caption).foregroundStyle(.secondary)
-                }
+        ContentUnavailableView {
+            Label { Text("The schemas match") } icon: {
+                Image(systemName: "checkmark.circle").foregroundStyle(Ink(.green))
             }
-            .font(.callout)
-            HStack(alignment: .top, spacing: Self.gutter) {
-                side(item.source, marks: diff.source)
-                side(item.target, marks: diff.target)
+        } description: {
+            VStack(spacing: 4) {
+                Text("^[\(comparison.identicalCount) object](inflect: true) compared.")
+                Text(SchemaComparisonView.scope).font(.caption)
             }
+        } actions: {
+            HStack {
+                Button("Compare Again", action: compare)
+                Button("Show Identical Objects") { showsObjects = true }
+                    .disabled(comparison.identical.isEmpty)
+                    .popover(isPresented: $showsObjects) { IdenticalObjects(objects: comparison.identical) }
+            }
+            .buttonStyle(.glassPill)
+            .fixedSize()
         }
-    }
-
-    private func side(_ text: String?, marks: [Range<String.Index>]) -> some View {
-        Group {
-            if let text {
-                DefinitionBox(text: text, tint: item.change.tint, marks: marks)
-            } else {
-                Text("Missing").font(.callout.italic()).foregroundStyle(.secondary).padding(8)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 }
 
-private struct DefinitionBox: View {
-    let text: String
-    let tint: Color
-    /// The words that differ from the other side.
-    var marks: [Range<String.Index>] = []
-
-    private var marked: AttributedString {
-        var marked = AttributedString(text)
-        for mark in marks {
-            guard let range = Range(mark, in: marked) else { continue }
-            marked[range].backgroundColor = tint.opacity(0.45)
-            // Not by colour alone.
-            marked[range].inlinePresentationIntent = .stronglyEmphasized
-        }
-        return marked
-    }
+struct IdenticalObjects: View {
+    let objects: [SchemaComparison.Identical]
 
     var body: some View {
-        Text(marked)
-            .font(.system(.callout, design: .monospaced))
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(8)
-            .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
-    }
-}
-
-// MARK: - Words and colours
-
-private extension SchemaComparison.Change {
-    var tint: Color {
-        switch self {
-        case .different: .orange
-        case .onlyInSource: .green
-        case .onlyInTarget: .red
+        List(objects) { object in
+            Label { Text(verbatim: object.name.title) } icon: { Image(systemName: object.kind.icon) }
+                .help(Text(verbatim: object.name.title))
         }
+        .scrollContentBackground(.hidden)
+        .frame(width: 300, height: min(CGFloat(objects.count) * 28 + 24, 360))
     }
 }
 
-private extension SchemaComparison.Object {
-    var title: String { name.schema.map { "\($0).\(name.name)" } ?? name.name }
+// MARK: - Shared pieces
+
+enum ComparisonMetrics {
+    /// What everything below the tab bar is set in by.
+    static let inset: CGFloat = 16
 }
 
-private extension SchemaComparison.ObjectKind {
+extension View {
+    /// The quiet surface a side of the comparison sits on, tinted if it is the one to change.
+    func comparisonSurface(_ tint: Color?, cornerRadius: CGFloat) -> some View {
+        background(tint.map { AnyShapeStyle($0.opacity(0.13)) } ?? AnyShapeStyle(.quaternary.opacity(0.4)),
+                   in: RoundedRectangle(cornerRadius: cornerRadius))
+    }
+}
+
+extension SchemaComparisonModel {
+    /// What marks this side when it is the one to change: its own colour, or the app's.
+    func mark(_ side: ComparisonSide) -> Color? {
+        changing == side ? changed?.tint ?? .accentColor : nil
+    }
+}
+
+/// A colour as text: bright on dark, deepened on light, where it could not be read.
+struct Ink: ShapeStyle {
+    let color: Color
+    init(_ color: Color) { self.color = color }
+
+    func resolve(in environment: EnvironmentValues) -> Color {
+        environment.colorScheme == .dark ? color.mix(with: .white, by: 0.2) : color.mix(with: .black, by: 0.42)
+    }
+}
+
+extension ComparedConnection {
+    var tint: Color? { ConnectionPalette.color(color) }
+}
+
+extension SchemaDescription.ObjectName {
+    var title: String { schema.map { "\($0).\(name)" } ?? name }
+}
+
+extension SchemaComparison.ObjectKind {
     var icon: String {
         switch self {
         case .table, .foreignTable: "tablecells"
@@ -385,38 +247,15 @@ private extension SchemaComparison.ObjectKind {
         case .sequence: "number"
         }
     }
-}
 
-private extension SchemaComparison.ItemKind {
     var title: LocalizedStringKey {
         switch self {
-        case .column: "Column"
-        case .primaryKey: "Primary Key"
-        case .foreignKey: "Foreign Key"
-        case .unique: "Unique Constraint"
-        case .check: "Check"
-        case .exclusion: "Exclusion Constraint"
-        case .index: "Index"
-        case .partitioning: "Partitioning"
-        case .storageEngine: "Storage Engine"
-        case .collation: "Collation"
-        case .settings: "Options"
-        case .definition: "Definition"
-        case .kind: "Kind of Object"
-        }
-    }
-}
-
-private extension SchemaComparison.Facet {
-    var title: LocalizedStringKey {
-        switch self {
-        case .type: "type"
-        case .nullability: "NULL allowed"
-        case .defaultValue: "default"
-        case .supply: "generated value"
-        case .collation: "collation"
-        case .onUpdate: "on update"
-        case .check: "check"
+        case .table: "Table"
+        case .foreignTable: "Foreign Table"
+        case .view: "View"
+        case .materializedView: "Materialized View"
+        case .enumType: "Enum"
+        case .sequence: "Sequence"
         }
     }
 }

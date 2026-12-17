@@ -7878,17 +7878,6 @@
         }
       }
     },
-    "Choose a source and a target, then press Compare. Both databases are only read.": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vyberte zdroj a cíl a stiskněte Porovnat. Z obou databází se jen čte."
-          }
-        }
-      }
-    },
     "Collation": {
       "extractionState": "manual",
       "localizations": {
@@ -7973,17 +7962,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Definice"
-          }
-        }
-      }
-    },
-    "Different": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Liší se"
           }
         }
       }
@@ -8076,28 +8054,6 @@
         }
       }
     },
-    "Missing in the source": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ve zdroji chybí"
-          }
-        }
-      }
-    },
-    "Missing in the target": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "V cíli chybí"
-          }
-        }
-      }
-    },
     "NULL allowed": {
       "extractionState": "manual",
       "localizations": {
@@ -8105,72 +8061,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "povolený NULL"
-          }
-        }
-      }
-    },
-    "Only in source": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Jen ve zdroji"
-          }
-        }
-      }
-    },
-    "Only in target": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Jen v cíli"
-          }
-        }
-      }
-    },
-    "Only the name differs": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Liší se jen názvem"
-          }
-        }
-      }
-    },
-    "Open Script": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Otevřít skript"
-          }
-        }
-      }
-    },
-    "Open Script for This Object": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Otevřít skript pro tento objekt"
-          }
-        }
-      }
-    },
-    "Opens the SQL that makes the target match the source in a new tab, without running it": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Otevře v nové záložce SQL, které srovná cíl se zdrojem. Samo se nespustí."
           }
         }
       }
@@ -8197,28 +8087,6 @@
         }
       }
     },
-    "Reading both schemas…": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Načítám obě schémata…"
-          }
-        }
-      }
-    },
-    "Script": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Skript"
-          }
-        }
-      }
-    },
     "Select an object to see how it differs": {
       "extractionState": "manual",
       "localizations": {
@@ -8230,17 +8098,6 @@
         }
       }
     },
-    "Source": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Zdroj"
-          }
-        }
-      }
-    },
     "Storage Engine": {
       "extractionState": "manual",
       "localizations": {
@@ -8248,61 +8105,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Úložiště (engine)"
-          }
-        }
-      }
-    },
-    "Swap Source and Target": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Prohodit zdroj a cíl"
-          }
-        }
-      }
-    },
-    "Target": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Cíl"
-          }
-        }
-      }
-    },
-    "The connection to bring in line with the source": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Připojení, které se má srovnat se zdrojem"
-          }
-        }
-      }
-    },
-    "The connection whose schema is the model": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Připojení, jehož schéma je vzorem"
-          }
-        }
-      }
-    },
-    "The schemas could not be compared": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Schémata se nepodařilo porovnat"
           }
         }
       }
@@ -8775,6 +8577,875 @@
           "stringUnit": {
             "state": "translated",
             "value": "Přes SSH tunel tento nástroj neumí ověřit certifikát serveru tak, jak to žádá režim TLS připojení. Umožní to méně přísný režim TLS v nastavení připojení."
+          }
+        }
+      }
+    },
+    "%@ doesn't have this": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ tohle nemá"
+          }
+        }
+      }
+    },
+    "%@ will change": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Změní se %@"
+          }
+        }
+      }
+    },
+    "%lld of %lld selected": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vybráno %1$lld z %2$lld"
+          }
+        }
+      }
+    },
+    "Back to Comparison": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zpět na porovnání"
+          }
+        }
+      }
+    },
+    "Both databases are only read.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Obě databáze se jen čtou."
+          }
+        }
+      }
+    },
+    "Choose Another Database…": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vybrat jinou databázi…"
+          }
+        }
+      }
+    },
+    "Choose a database…": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vyberte databázi…"
+          }
+        }
+      }
+    },
+    "Compare Again": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Porovnat znovu"
+          }
+        }
+      }
+    },
+    "Comparison": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Porovnání"
+          }
+        }
+      }
+    },
+    "Comparison Options": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Možnosti porovnání"
+          }
+        }
+      }
+    },
+    "Could not be read": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nepodařilo se načíst"
+          }
+        }
+      }
+    },
+    "Edit Connection…": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upravit připojení…"
+          }
+        }
+      }
+    },
+    "Enum": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Výčtový typ"
+          }
+        }
+      }
+    },
+    "Foreign Table": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cizí tabulka"
+          }
+        }
+      }
+    },
+    "Include in Script": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zahrnout do skriptu"
+          }
+        }
+      }
+    },
+    "Materialized View": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Materializovaný pohled"
+          }
+        }
+      }
+    },
+    "Nothing is selected, so there is nothing to write.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nic není vybráno, takže není co psát."
+          }
+        }
+      }
+    },
+    "Open in Editor": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Otevřít v editoru"
+          }
+        }
+      }
+    },
+    "Others": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ostatní"
+          }
+        }
+      }
+    },
+    "Prepare Script": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Připravit skript"
+          }
+        }
+      }
+    },
+    "Reading the schema…": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Načítá se schéma…"
+          }
+        }
+      }
+    },
+    "Rename…": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Přejmenovat…"
+          }
+        }
+      }
+    },
+    "Save As…": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uložit jako…"
+          }
+        }
+      }
+    },
+    "Script: %@ → %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skript: %@ → %@"
+          }
+        }
+      }
+    },
+    "Select All": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vybrat vše"
+          }
+        }
+      }
+    },
+    "Sequence": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sekvence"
+          }
+        }
+      }
+    },
+    "Show Identical Objects": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zobrazit shodné objekty"
+          }
+        }
+      }
+    },
+    "Table": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tabulka"
+          }
+        }
+      }
+    },
+    "The database can't change this in place. The script says what is left to do.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Databáze to neumí změnit na místě. Ve skriptu je napsáno, co zbývá udělat."
+          }
+        }
+      }
+    },
+    "The schema of %@ could not be read": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nepodařilo se načíst schéma: %@"
+          }
+        }
+      }
+    },
+    "The script could not be put together": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skript se nepodařilo sestavit"
+          }
+        }
+      }
+    },
+    "The script creates it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skript ji vytvoří."
+          }
+        }
+      }
+    },
+    "The script has the DROP commented out. Uncomment it only if it should really go.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Příkaz DROP je ve skriptu zakomentovaný. Odkomentujte ho, jen když se má opravdu smazat."
+          }
+        }
+      }
+    },
+    "These refer to it and would have to go first: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Odkazují na ni a musely by pryč dřív: %@"
+          }
+        }
+      }
+    },
+    "View": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pohled"
+          }
+        }
+      }
+    },
+    "in a transaction": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "v transakci"
+          }
+        }
+      }
+    },
+    "to drop": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ke smazání"
+          }
+        }
+      }
+    },
+    "will be added": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "vytvoří se"
+          }
+        }
+      }
+    },
+    "^[%lld difference](inflect: true)": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld rozdíl"
+                }
+              },
+              "few": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld rozdíly"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld rozdílů"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "^[%lld object](inflect: true)": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld objekt"
+                }
+              },
+              "few": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld objekty"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld objektů"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Read, ^[%lld object](inflect: true)": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Načteno, %lld objekt"
+                }
+              },
+              "few": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Načteno, %lld objekty"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Načteno, %lld objektů"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "^[%lld statement](inflect: true)": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld příkaz"
+                }
+              },
+              "few": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld příkazy"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld příkazů"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "^[%lld statement](inflect: true) ahead of the transaction": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld příkaz před transakcí"
+                }
+              },
+              "few": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld příkazy před transakcí"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld příkazů před transakcí"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "^[%lld statement](inflect: true) that would lose data, commented out in the script": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld příkaz by smazal data, ve skriptu je zakomentovaný"
+                }
+              },
+              "few": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld příkazy by smazaly data, ve skriptu jsou zakomentované"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld příkazů by smazalo data, ve skriptu jsou zakomentované"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%@ · %@": {
+      "shouldTranslate": false
+    },
+    "%@, %@": {
+      "shouldTranslate": false
+    },
+    "Same name": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stejný název"
+          }
+        }
+      }
+    },
+    "Different on each side": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Na každé straně jiné"
+          }
+        }
+      }
+    },
+    "Drops the script and goes back to comparing": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zahodí skript a vrátí se k porovnání"
+          }
+        }
+      }
+    },
+    "Just Compare": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jen porovnat"
+          }
+        }
+      }
+    },
+    "Opens it in a new tab connected to %@. You run it yourself.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Otevře ho v nové záložce připojené k %@. Spustíte ho sami."
+          }
+        }
+      }
+    },
+    "Puts together SQL that would make one side match the other. It only gets written, not run.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sestaví SQL, které by jednu stranu srovnalo podle druhé. Jen ho napíše, nespustí."
+          }
+        }
+      }
+    },
+    "Show Script": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zobrazit skript"
+          }
+        }
+      }
+    },
+    "Which database should change?": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Která databáze se má změnit?"
+          }
+        }
+      }
+    },
+    "^[%lld different object](inflect: true)": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld odlišný objekt"
+                }
+              },
+              "few": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld odlišné objekty"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld odlišných objektů"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Only in %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Má jen %@"
+          }
+        }
+      }
+    },
+    "Both connections have the same name, so they go by their server here.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Obě připojení se jmenují stejně, proto je tu rozlišuje server."
+          }
+        }
+      }
+    },
+    "Dropping it would take its data along.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Smazáním by zmizela i data."
+          }
+        }
+      }
+    },
+    "I know it is read-only": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vím, že je jen ke čtení"
+          }
+        }
+      }
+    },
+    "To be done by hand": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Je potřeba ručně"
+          }
+        }
+      }
+    },
+    "You marked this connection read-only. Tessera asks before anything writes to it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Připojení jste označili jen ke čtení. Než do něj cokoli zapíše, Tessera se zeptá."
+          }
+        }
+      }
+    },
+    "commented out": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "zakomentováno"
+          }
+        }
+      }
+    },
+    "model": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "vzor"
+          }
+        }
+      }
+    },
+    "only the name differs": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "liší se jen název"
+          }
+        }
+      }
+    },
+    "will change": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "změní se"
+          }
+        }
+      }
+    },
+    "would lose data, commented out": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "smazal by data, zakomentováno"
+          }
+        }
+      }
+    },
+    "Swap Sides": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prohodit strany"
+          }
+        }
+      }
+    },
+    "Change the Other Side Instead": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Změnit místo toho druhou stranu"
+          }
+        }
+      }
+    },
+    "The script can't create it; its last part says why.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skript to vytvořit neumí; proč, píše na konci."
           }
         }
       }

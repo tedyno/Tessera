@@ -263,17 +263,17 @@ struct TabChipBody: View {
                 .foregroundStyle(.secondary)
             // Always present, so a tab never loses its connection status just
             // because it isn't reconnected yet.
-            if tab.kind != .mcpActivity { StatusDot(tab.session?.status) }
+            if tab.kind != .mcpActivity, tab.kind != .comparison { StatusDot(tab.session?.status) }
             // The title always reserves the width of its *heavier* form. Active
             // and inactive differ by a font weight, so the same tab is two
             // different widths — and every change of which tab is active would
             // shuffle the whole strip, most visibly at the end of a drag.
             ZStack {
-                Text(tab.title)
+                title
                     .font(.system(size: 12, weight: .medium))
                     .hidden()
                     .accessibilityHidden(true)
-                Text(tab.title)
+                title
                     .font(.system(size: 12, weight: isActive ? .medium : .regular))
                     .foregroundStyle(isActive ? .primary : .secondary)
             }
@@ -282,7 +282,10 @@ struct TabChipBody: View {
                     .help("Uncommitted changes")
                     .transition(.scale.combined(with: .opacity))
             }
-            if showConnection, let session = tab.session {
+            if let comparison = tab.comparison, let source = comparison.source {
+                ComparisonDirectionLabel(source: source, target: comparison.target, titles: comparison.titles,
+                                         changing: comparison.changing)
+            } else if showConnection, let session = tab.session {
                 Text(session.qualifiedName)
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
@@ -308,6 +311,10 @@ struct TabChipBody: View {
             RoundedRectangle(cornerRadius: 8)
                 .stroke(isActive ? (tint ?? Color.accentColor).opacity(0.4) : .clear, lineWidth: 1))
         .contentShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var title: Text {
+        tab.kind == .comparison ? Text("Comparison") : Text(verbatim: tab.title)
     }
 
     private var tint: Color? { ConnectionPalette.color(tab.session?.colorName) }

@@ -10,6 +10,12 @@ struct ConnectionOption: Identifiable, Hashable {
     let id: UUID
     let name: String
     let path: [String]
+    var color: String?
+    var isReadOnly = false
+    /// Has the same name as the connection it is being chosen for. Listed ahead of the others.
+    var isNamesake = false
+    /// The server, where nothing else tells two options apart.
+    var server: String?
 }
 
 /// Column 3 — the detail area. Renders the tiling pane tree (each pane its own tab

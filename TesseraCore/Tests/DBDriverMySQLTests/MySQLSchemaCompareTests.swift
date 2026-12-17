@@ -157,6 +157,27 @@ class MySQLSchemaCompareTests: XCTestCase {
 
     /// Left out, they would go back to the default: the view would read with the rights of
     /// whoever ran the script.
+    func testForeignKeyAndAccentedTextSurviveTheScript() async throws {
+        func tables(_ type: String) -> String {
+            """
+            CREATE TABLE rodič (id \(type) NOT NULL PRIMARY KEY);
+            CREATE TABLE dítě (id int PRIMARY KEY, rodič \(type), CONSTRAINT vazba FOREIGN KEY (rodič) REFERENCES rodič (id) ON DELETE CASCADE);
+            """
+        }
+        try await run(tables("bigint") + """
+            CREATE TABLE zákazník (id int PRIMARY KEY, n int, jméno varchar(20) NOT NULL DEFAULT 'Žluťoučký',
+                                   CONSTRAINT délka CHECK (jméno <> 'kůň ''x'' é'), CONSTRAINT meze CHECK (n > -9 OR n IN (-3, 4)));
+            """, on: Self.source)
+        try await run(tables("int") + """
+            INSERT INTO rodič VALUES (1);
+            INSERT INTO dítě VALUES (1, 1);
+            CREATE TABLE zákazník (id int PRIMARY KEY, n int, jméno varchar(20) NOT NULL);
+            """, on: Self.target)
+        try await run(try await script(try await compare()), on: Self.target)
+        let after = try await compare()
+        XCTAssertTrue(after.objects.isEmpty, "\(summary(after))")
+    }
+
     func testViewsKeepTheirSecurityAndCheckOption() async throws {
         try await run("""
             CREATE TABLE t (id int PRIMARY KEY, name varchar(9));

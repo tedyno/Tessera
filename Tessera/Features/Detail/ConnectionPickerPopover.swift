@@ -22,8 +22,9 @@ struct ConnectionPickerPopover: View {
 
     private var results: [ConnectionOption] {
         let byID = Dictionary(options.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        return ConnectionFilter.matches(options.map { .init(id: $0.id, name: $0.name, path: $0.path) },
-                                        query: query, near: currentPath).compactMap { byID[$0.id] }
+        let found = ConnectionFilter.matches(options.map { .init(id: $0.id, name: $0.name, path: $0.path) },
+                                             query: query, near: currentPath).compactMap { byID[$0.id] }
+        return found.filter(\.isNamesake) + found.filter { !$0.isNamesake }
     }
 
     var body: some View {
@@ -59,6 +60,16 @@ struct ConnectionPickerPopover: View {
                             .padding(.vertical, 20)
                     }
                     ForEach(Array(results.enumerated()), id: \.element.id) { index, option in
+                        if let heading = heading(above: index) {
+                            Text(heading)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 16)
+                                .padding(.top, 8)
+                                .padding(.bottom, 3)
+                                .accessibilityAddTraits(.isHeader)
+                        }
                         row(option, selected: index == selection)
                             .contentShape(Rectangle())
                             .onTapGesture { choose(option) }
@@ -84,21 +95,33 @@ struct ConnectionPickerPopover: View {
         }
     }
 
+    /// Only where the options say which of them share the name.
+    private func heading(above index: Int) -> LocalizedStringKey? {
+        guard results.first?.isNamesake == true else { return nil }
+        if index == 0 { return "Same name" }
+        return !results[index].isNamesake && results[index - 1].isNamesake ? "Others" : nil
+    }
+
     private func row(_ option: ConnectionOption, selected: Bool) -> some View {
         HStack(spacing: 9) {
             Image(systemName: "cylinder.split.1x2")
                 .frame(width: 16)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(ConnectionPalette.color(option.color).map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary))
             VStack(alignment: .leading, spacing: 1) {
                 Text(option.name)
-                if !option.path.isEmpty {
-                    Text(option.path.joined(separator: " › "))
+                let place = [option.path.joined(separator: " › "), option.server ?? ""].filter { !$0.isEmpty }
+                if !place.isEmpty {
+                    Text(verbatim: place.joined(separator: " · "))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
             }
             Spacer(minLength: 8)
+            if option.isReadOnly {
+                Image(systemName: "lock.fill").font(.caption).foregroundStyle(.secondary)
+                    .help("read-only").accessibilityLabel("read-only")
+            }
             if option.id == currentID {
                 Image(systemName: "checkmark").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             }
