@@ -38,6 +38,7 @@ let package = Package(
             dependencies: [
                 "DBKit",
                 .product(name: "PostgresNIO", package: "postgres-nio"),
+                .product(name: "NIOPosix", package: "swift-nio"),
             ]
         ),
         .target(

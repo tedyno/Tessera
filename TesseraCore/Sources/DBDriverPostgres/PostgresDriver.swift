@@ -1,6 +1,7 @@
 import Foundation
 import DBKit
 import PostgresNIO
+import NIOPosix
 import NIOSSL
 import Logging
 
@@ -36,6 +37,9 @@ public actor PostgresDriver: DatabaseDriver {
     /// `pg_backend_pid()` round-trip.
     private var backendPIDCache: [PostgresConnection.ID: Int] = [:]
     private static let logger = Logger(label: "io.github.tedyno.tessera.postgres")
+    /// Not the library's choice on a Mac, Network.framework, which waits for a server that
+    /// refuses to change its mind and then reports a time-out.
+    private static let network = MultiThreadedEventLoopGroup.singleton
     private static let connectionIDs = ConnectionIDs()
 
     // Serializes a dedicated session: a statement and what goes around it (a cursor, a
@@ -76,10 +80,14 @@ public actor PostgresDriver: DatabaseDriver {
         await close()
         target = Target(profile: profile, secrets: secrets, endpoint: endpoint)
         do {
+            let probe = try await openConnection()
             if owner == nil {
+                // The pool retries a server that refuses for as long as it is asked to,
+                // and never says why. A single connection does, at once.
+                connection = nil
+                try? await probe.close()
+                guard target != nil else { throw CancellationError() }
                 openPool()
-            } else {
-                _ = try await openConnection()
             }
             // Fails fast on bad credentials, and tells how the server reads '\'.
             let setting = try await execute("SHOW standard_conforming_strings", maxRows: nil)
@@ -109,7 +117,7 @@ public actor PostgresDriver: DatabaseDriver {
             tls: Self.makeTLS(target.profile.tlsMode)
         )
         configuration.options.tlsServerName = NetworkEndpoint.tlsServerName(for: target.profile.host)
-        let client = PostgresClient(configuration: configuration)
+        let client = PostgresClient(configuration: configuration, eventLoopGroup: Self.network)
         self.client = client
         // The pool only works while `run()` is executing; keep it alive in a task.
         runTask = Task { await client.run() }
@@ -128,7 +136,7 @@ public actor PostgresDriver: DatabaseDriver {
             )
             configuration.options.tlsServerName = NetworkEndpoint.tlsServerName(for: target.profile.host)
             let connection = try await PostgresConnection.connect(
-                configuration: configuration, id: Self.connectionIDs.next(), logger: Self.logger)
+                on: Self.network.next(), configuration: configuration, id: Self.connectionIDs.next(), logger: Self.logger)
             self.connection = connection
             state = SQLSessionState()
             backendPIDCache = [:]
@@ -419,11 +427,24 @@ public actor PostgresDriver: DatabaseDriver {
 
     public func syntax() async -> SQLSyntax? { serverSyntax }
 
+    /// What went wrong short of the server's own answer. The library's description only
+    /// says that it won't tell.
+    private static func transportMessage(_ error: Error) -> String {
+        let cause = (error as? PSQLError)?.underlying ?? error
+        guard let failed = cause as? NIOConnectionError else {
+            return (cause as? PSQLError).map { String(describing: $0.code) } ?? String(describing: cause)
+        }
+        if let refusal = failed.connectionErrors.first {
+            return "\(failed.host):\(failed.port): \(refusal.error)"
+        }
+        return "\(failed.host): \(failed.dnsAError ?? failed.dnsAAAAError ?? error)"
+    }
+
     /// PostgresNIO's `PSQLError.description` is deliberately generic (to avoid
     /// leaking data in logs). Pull the real server message/detail/hint out of it.
     private static func queryErrorMessage(_ error: Error) -> String {
         guard let psql = error as? PSQLError, let info = psql.serverInfo else {
-            return String(describing: error)
+            return transportMessage(error)
         }
         var line = ""
         if let severity = info[.localizedSeverity] { line += "\(severity): " }

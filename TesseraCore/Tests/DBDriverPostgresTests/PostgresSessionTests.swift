@@ -45,6 +45,35 @@ final class PostgresSessionTests: XCTestCase {
         try await driver.execute("SELECT pg_backend_pid()", maxRows: nil).rows[0][0].text!
     }
 
+    // MARK: Connecting
+
+    /// A pool alone keeps trying, so a wrong port took until the time-out to show, and
+    /// showed as one.
+    func testConnectingFailsAtOnceAndSaysWhy() async throws {
+        func failure(host: String, port: Int, password: String?) async -> String {
+            var secrets = secrets
+            secrets.databasePassword = password
+            let driver = PostgresDriver()
+            do {
+                try await driver.connect(profile: profile, secrets: secrets, endpoint: NetworkEndpoint(host: host, port: port))
+                await driver.close()
+                return "connected"
+            } catch DatabaseError.connectionFailed(let message) {
+                return message
+            } catch {
+                return "unexpected: \(error)"
+            }
+        }
+        let start = ContinuousClock.now
+        let refused = await failure(host: "127.0.0.1", port: 1, password: nil)
+        XCTAssertTrue(refused.hasPrefix("127.0.0.1:1: ") && refused.lowercased().contains("refused"), refused)
+        let unknown = await failure(host: "nowhere.invalid", port: 5432, password: nil)
+        XCTAssertTrue(unknown.hasPrefix("nowhere.invalid: "), unknown)
+        let rejected = await failure(host: profile.host, port: profile.port, password: "wrong")
+        XCTAssertTrue(rejected.contains("password authentication failed"), rejected)
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(5))
+    }
+
     // MARK: Transactions
 
     /// The tracked state has to be the server's, for every way in and out.
