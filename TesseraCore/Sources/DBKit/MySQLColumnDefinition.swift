@@ -89,6 +89,12 @@ public struct MySQLColumnDefinition: Equatable, Sendable {
         let lowered = type.lowercased()
         let keepsCharset = Self.textTypes.contains(String(family))
             && !lowered.contains("collate") && !lowered.contains("character set")
+        // A generated column says whether it may be NULL after its expression, and MariaDB
+        // doesn't let it say so at all.
+        if attributes.uppercased().hasPrefix("GENERATED ") || attributes.uppercased().hasPrefix("AS ") {
+            return [type, keepsCharset ? charset : "", attributes, isNullable ? "" : "NOT NULL"]
+                .filter { !$0.isEmpty }.joined(separator: " ")
+        }
         return [type, keepsCharset ? charset : "", isNullable ? "NULL" : "NOT NULL",
                 defaultsToNull && isNullable ? "DEFAULT NULL" : "", attributes]
             .filter { !$0.isEmpty }.joined(separator: " ")

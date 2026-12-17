@@ -69,7 +69,7 @@ final class SchemaDDLTests: XCTestCase {
                        "enum('a','b','c') COLLATE utf8mb4_bin NOT NULL DEFAULT 'a'")
         XCTAssertEqual(modified("seen", type: "datetime"), "datetime NULL DEFAULT NULL ON UPDATE CURRENT_TIMESTAMP")
         XCTAssertEqual(modified("sum", type: "bigint"),
-                       "bigint NULL GENERATED ALWAYS AS ((`id` + 1)) VIRTUAL /*!80023 INVISIBLE */")
+                       "bigint GENERATED ALWAYS AS ((`id` + 1)) VIRTUAL /*!80023 INVISIBLE */")
         XCTAssertEqual(modified("we`ird", nullable: false), "text NOT NULL")
         XCTAssertNil(modified("missing"))
     }
