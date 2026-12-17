@@ -92,4 +92,18 @@ final class MCPSQLPolicyTests: XCTestCase {
             XCTAssertNotEqual(try? access(command, .redis), .readOnly, command)
         }
     }
+
+    /// Under another delimiter a lone `;` is a statement, which read on its own has no code.
+    func testStatementWithoutCodeIsRefused() {
+        for engine in [DatabaseKind.mysql, .mariadb, .postgres, .sqlite] {
+            XCTAssertThrowsError(try access("DELIMITER //\n;\n//", engine))
+        }
+        XCTAssertTrue(DatabaseKind.mysql.consolePipeline.mayWrite(";"))
+    }
+
+    func testEscapedNamesCannotHideAFunction() throws {
+        XCTAssertEqual(try access(#"SELECT U&"\0064blink_exec"('', 'DELETE FROM t')"#), .write)
+        XCTAssertEqual(try access(#"SELECT u&"d!0061ta" UESCAPE '!' FROM t"#), .write)
+        XCTAssertEqual(try access(#"SELECT u & "flags" FROM t"#), .readOnly)
+    }
 }

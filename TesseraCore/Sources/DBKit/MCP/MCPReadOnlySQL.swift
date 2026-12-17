@@ -66,9 +66,11 @@ public enum MCPSQLPolicy {
         }
         let statement = statements[0]
         let code = SQLTokens(statement, syntax: syntax).code()
-        let isTransactionControl = transactionKeywords.contains(code[0].keyword)
-            || (code[0].isWord("START") && code.dropFirst().first?.isWord("TRANSACTION") == true)
-            || (code[0].isWord("BEGIN") && code.dropFirst().first?.isWord("NOT") != true)
+        // `DELIMITER` can make a statement out of what is none read on its own, a lone `;`.
+        guard let first = code.first else { throw Rejection("The query is empty.") }
+        let isTransactionControl = transactionKeywords.contains(first.keyword)
+            || (first.isWord("START") && code.dropFirst().first?.isWord("TRANSACTION") == true)
+            || (first.isWord("BEGIN") && code.dropFirst().first?.isWord("NOT") != true)
         guard !isTransactionControl else {
             throw Rejection("Each call runs on its own connection, so a transaction can't span calls.")
         }
@@ -88,6 +90,12 @@ public enum MCPSQLPolicy {
               readOnlyStarts.contains(first.keyword),
               !code.contains(where: { $0.kind == .word && writeKeywords.contains($0.keyword) })
         else { return false }
+        // `U&"\0064blink"` spells a name the checks below wouldn't recognise.
+        guard !code.indices.dropLast(2).contains(where: { index in
+            code[index].isWord("U") && code[index + 1].isSymbol("&") && code[index + 2].kind == .quotedIdentifier
+                && code[index].range.upperBound == code[index + 1].range.lowerBound
+                && code[index + 1].range.upperBound == code[index + 2].range.lowerBound
+        }) else { return false }
         return !zip(code, code.dropFirst()).contains { name, next in
             next.isSymbol("(") && name.name.map(hasSideEffects) == true
         }
