@@ -381,6 +381,9 @@ final class ConnectionsModel {
     /// tabs and the status bar — can follow without a reconnect.
     var onProfileChanged: (ConnectionProfile) -> Void = { _ in }
 
+    /// Fired after anything in the tree was added, moved, renamed or removed.
+    var onOrganizerChanged: () -> Void = {}
+
     /// Fired after that when the profile now leads somewhere else, or there another way.
     var onTargetChanged: (ConnectionProfile) -> Void = { _ in }
 
@@ -596,6 +599,7 @@ final class ConnectionsModel {
     }
 
     private func saveOrganizer() {
+        onOrganizerChanged()
         if let data = try? organizerStore.encode(organizer) { organizerWriter.submit(data) }
     }
 }

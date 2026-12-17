@@ -187,7 +187,19 @@ struct PaneView: View {
             model.activate(tab)
             showConnectionPicker = true
         } label: {
-            Label(tab.session?.name ?? "No connection", systemImage: "cylinder.split.1x2")
+            Label {
+                HStack(spacing: 4) {
+                    if let session = tab.session {
+                        Text(verbatim: session.name)
+                        // Only when the name alone could mean another database.
+                        if session.place.isNameShared, !session.place.label.isEmpty {
+                            Text(verbatim: session.place.label).foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text("No connection")
+                    }
+                }
+            } icon: { Image(systemName: "cylinder.split.1x2") }
         }
         .buttonStyle(.plain).fixedSize().controlSize(.small).pillChrome()
         .help("Connection this tab runs against")

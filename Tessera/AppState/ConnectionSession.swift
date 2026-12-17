@@ -34,9 +34,12 @@ final class ConnectionSession: Identifiable {
     /// connections that share a name but live in different folders.
     var location: [String] = []
 
-    /// Name qualified by its deepest folder when it has one ("db · staging").
+    /// As much of `location` as tells this connection from others of the same name.
+    var place = ConnectionPlace()
+
+    /// Name qualified by where it lives ("db · staging").
     var qualifiedName: String {
-        location.last.map { "\(name) · \($0)" } ?? name
+        place.label.isEmpty ? name : "\(name) · \(place.label)"
     }
     /// Full breadcrumb including the connection name (for a tooltip).
     var pathLabel: String { (location + [name]).joined(separator: " / ") }

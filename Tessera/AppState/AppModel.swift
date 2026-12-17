@@ -69,11 +69,15 @@ final class AppModel {
         // Recoloring or renaming a connection must show up in the open tabs'
         // chips and the status bar immediately, not on the next reconnect.
         connections.onProfileChanged = { [weak self] profile in
-            guard let self, let session = self.console.session(for: profile.id) else { return }
+            guard let self else { return }
+            // Also when it isn't open: its name can now be, or no longer be, another's.
+            syncPlaces()
+            guard let session = console.session(for: profile.id) else { return }
             session.name = profile.name
             session.colorName = profile.color
             session.location = self.connections.path(forProfile: profile.id)
         }
+        connections.onOrganizerChanged = { [weak self] in self?.syncPlaces() }
 
         // A live session would go on talking to the old server under the new one's name.
         connections.onTargetChanged = { [weak self] profile in
@@ -708,8 +712,39 @@ final class AppModel {
         let session = console.ensureSession(profile: profile)
         session.name = profile.name
         session.colorName = profile.color
-        session.location = connections.path(forProfile: profile.id)
+        let (location, place) = place(ofProfile: profile.id)
+        if session.location != location { session.location = location }
+        if session.place != place { session.place = place }
         return session
+    }
+
+    /// Where each connection lives. Kept, because telling namesakes apart takes all of them.
+    @ObservationIgnored private var places: [UUID: ConnectionPlace]?
+
+    private func place(ofProfile id: UUID) -> (location: [String], place: ConnectionPlace) {
+        let places = places ?? ConnectionPlace.places(of: connections.profiles.map {
+            .init(id: $0.id, name: $0.name, path: connections.path(forProfile: $0.id))
+        })
+        self.places = places
+        return (connections.path(forProfile: id), places[id] ?? ConnectionPlace())
+    }
+
+    /// The connection's name, and its place only if it isn't the only one called that.
+    func connectionTitle(ofProfile id: UUID) -> String? {
+        guard let name = connections.profile(id: id)?.name else { return nil }
+        let place = place(ofProfile: id).place
+        return place.isNameShared && !place.label.isEmpty ? "\(name) · \(place.label)" : name
+    }
+
+    /// Brings the open connections in line after a rename or a move, of theirs or of a
+    /// namesake or folder.
+    private func syncPlaces() {
+        places = nil
+        for session in console.sessions {
+            let (location, place) = place(ofProfile: session.id)
+            if session.location != location { session.location = location }
+            if session.place != place { session.place = place }
+        }
     }
 
     func disconnect(profileID: UUID) {
