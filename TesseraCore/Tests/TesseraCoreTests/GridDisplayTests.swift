@@ -69,4 +69,11 @@ final class GridDisplayTests: XCTestCase {
         XCTAssertEqual(order(["NaN", "2", "abc", "-1", "10"]), ["-1", "2", "10", "NaN", "abc"])
         XCTAssertEqual(order(["NaN", "2", "abc", "-1"], ascending: false), ["abc", "NaN", "2", "-1"])
     }
+
+    func testColumnsFillTheWidthButNeverOverflowIt() {
+        XCTAssertEqual(GridDisplay.columnWidths([60], filling: 1094), [1094])
+        XCTAssertEqual(GridDisplay.columnWidths([100, 60, 61], filling: 1000), [359, 319, 320])
+        XCTAssertEqual(GridDisplay.columnWidths([400, 420], filling: 500), [400, 420])
+        XCTAssertEqual(GridDisplay.columnWidths([], filling: 500), [])
+    }
 }

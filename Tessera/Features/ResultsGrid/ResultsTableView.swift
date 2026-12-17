@@ -2097,9 +2097,13 @@ struct ResultsTableView: NSViewRepresentable {
             guard let tableView, !userAdjustedColumns,
                   let clip = tableView.enclosingScrollView?.contentView,
                   let result else { return }
-            let width = clip.bounds.width
             let count = tableView.tableColumns.count
-            guard width > 0, count > 0, count == result.columns.count else { return }
+            guard count > 0, count == result.columns.count else { return }
+            // The table's style keeps a margin on both sides of the columns. Left out, the
+            // right-aligned numbers of the last column end up beyond the edge.
+            let width = clip.bounds.width - 2 * tableView.rect(ofColumn: 0).minX
+                - tableView.intercellSpacing.width * CGFloat(count)
+            guard width > 0 else { return }
             let key = "\(Int(width))-\(tab.resultVersion)-\(count)"
             guard key != lastSpreadKey else { return }
             lastSpreadKey = key
@@ -2116,14 +2120,9 @@ struct ResultsTableView: NSViewRepresentable {
                     + CGFloat(column.typeName.count) * 6 + 34
                 ideal.append(min(max(content, header, 60), 420))
             }
-            let total = ideal.reduce(0, +) + tableView.intercellSpacing.width * CGFloat(count)
-            if total < width {
-                let extra = (width - total) / CGFloat(count)
-                for index in ideal.indices { ideal[index] += extra }
-            }
             suppressColumnResizeTracking = true
-            for (index, column) in tableView.tableColumns.enumerated() where index < ideal.count {
-                column.width = ideal[index].rounded(.down)
+            for (column, fitted) in zip(tableView.tableColumns, GridDisplay.columnWidths(ideal.map { Double($0) }, filling: width)) {
+                column.width = fitted
             }
             suppressColumnResizeTracking = false
         }

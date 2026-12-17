@@ -5,6 +5,14 @@ import Foundation
 /// returns data-row indices in display order, so it is unit-testable without any UI.
 public enum GridDisplay {
 
+    /// Shares out what `width` has left over evenly. Columns that need more than there is
+    /// keep their widths, and the grid scrolls. Whole points, never more than `width`.
+    public static func columnWidths(_ ideal: [Double], filling width: Double) -> [Double] {
+        let extra = max(width - ideal.reduce(0, +), 0) / Double(max(ideal.count, 1))
+        return ideal.map { ($0 + extra).rounded(.down) }
+    }
+
+
     /// Data-row indices whose fetched cells (or pending edits) contain `query`,
     /// case-insensitively. `query` is assumed non-empty.
     public static func searchMatches(rows: [[Cell]], query: String,
