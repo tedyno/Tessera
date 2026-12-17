@@ -308,6 +308,7 @@ final class ConnectionsModel {
     @discardableResult
     func addConnection(_ profile: ConnectionProfile, secrets: Secrets, into parentID: UUID? = nil) -> UUID {
         store(secrets, for: profile)
+        profiles.append(profile)
         saveProfiles()
         let ref = ConnectionRef(profileID: profile.id)
         let node = OrganizerNode.connection(.init(id: ref.id, profileID: profile.id))
