@@ -36,6 +36,7 @@ struct DetailView: View {
     /// Opens the New Connection sheet (empty state on a fresh install).
     var onNewConnection: () -> Void = { }
     var comparison: ComparisonActions
+    var mcp: MCPActivitySource
 
     /// Owns the tab drag for this window's detail area; handed to every pane
     /// through `PaneEnv`.
@@ -55,6 +56,7 @@ struct DetailView: View {
                 focusTrigger: focusTrigger,
                 onNewConnection: onNewConnection,
                 comparison: comparison,
+                mcp: mcp,
                 showingHistory: $showingHistory,
                 showingSaveQuery: $showingSaveQuery,
                 saveQueryTitle: $saveQueryTitle,
@@ -68,6 +70,7 @@ struct DetailView: View {
             Divider()
             DetailStatusBar(model: model,
                             jobs: jobs,
+                            mcp: mcp,
                             isReadOnly: isReadOnly,
                             showingConnectionLog: $showingConnectionLog,
                             onExportResult: onExportResult)

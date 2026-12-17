@@ -3584,17 +3584,6 @@
         }
       }
     },
-    "Requests from MCP clients will appear here.": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Požadavky od MCP klientů se objeví zde."
-          }
-        }
-      }
-    },
     "Require NOT NULL": {
       "extractionState": "manual",
       "localizations": {
@@ -8493,6 +8482,277 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "%lld rows written to %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zapsáno řádků: %1$lld, soubor %2$@"
+          }
+        }
+      }
+    },
+    "Clears what has finished. The list is never saved to disk.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Smaže dokončené. Seznam se nikdy neukládá na disk."
+          }
+        }
+      }
+    },
+    "Every query an MCP client runs shows up here the moment it starts.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Každý dotaz, který MCP klient pustí, se tu objeví hned, jak začne."
+          }
+        }
+      }
+    },
+    "Nobody answered in time": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nikdo včas neodpověděl"
+          }
+        }
+      }
+    },
+    "Not shown, another approval was open": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nezobrazeno, čekalo jiné schválení"
+          }
+        }
+      }
+    },
+    "Open in Console": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Otevřít v konzoli"
+          }
+        }
+      }
+    },
+    "Open in a console without running it": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Otevře v konzoli, ale nespustí"
+          }
+        }
+      }
+    },
+    "Running": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Běží"
+          }
+        }
+      }
+    },
+    "Show All": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zobrazit celé"
+          }
+        }
+      }
+    },
+    "Show Less": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zobrazit méně"
+          }
+        }
+      }
+    },
+    "Show the queries MCP clients run": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ukáže dotazy, které pouštějí MCP klienti"
+          }
+        }
+      }
+    },
+    "The MCP server is off. Turn it on in Settings.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MCP server je vypnutý. Zapnete ho v Nastavení."
+          }
+        }
+      }
+    },
+    "The client gave up waiting": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Klient přestal čekat"
+          }
+        }
+      }
+    },
+    "Waiting for your approval": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Čeká na vaše schválení"
+          }
+        }
+      }
+    },
+    "Writes only": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jen zápisy"
+          }
+        }
+      }
+    },
+    "Written to %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uloženo do %@"
+          }
+        }
+      }
+    },
+    "You declined it": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Odmítnuto vámi"
+          }
+        }
+      }
+    },
+    "without asking": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bez dotazu"
+          }
+        }
+      }
+    },
+    "write": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "zápis"
+          }
+        }
+      }
+    },
+    "%lld rows, cut off at the limit": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "variations": {
+            "plural": {
+              "few": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld řádky, uříznuto na limitu"
+                }
+              },
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld řádek, uříznuto na limitu"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld řádků, uříznuto na limitu"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Ask Again": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zase se ptát"
+          }
+        }
+      }
+    },
+    "You allowed a connection for 5 minutes. Click to be asked about every request again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Povolili jste připojení na 5 minut. Kliknutím se Tessera zase bude ptát na každý požadavek."
+          }
+        }
+      }
+    },
+    "The connection is set to allow writes without approval, or you allowed it for 5 minutes.": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Připojení má povolené zápisy bez schválení, nebo jste ho povolili na 5 minut."
           }
         }
       }

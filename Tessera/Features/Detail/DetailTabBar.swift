@@ -263,7 +263,7 @@ struct TabChipBody: View {
                 .foregroundStyle(.secondary)
             // Always present, so a tab never loses its connection status just
             // because it isn't reconnected yet.
-            StatusDot(tab.session?.status)
+            if tab.kind != .mcpActivity { StatusDot(tab.session?.status) }
             // The title always reserves the width of its *heavier* form. Active
             // and inactive differ by a font weight, so the same tab is two
             // different widths — and every change of which tab is active would

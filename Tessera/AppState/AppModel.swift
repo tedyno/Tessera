@@ -25,7 +25,6 @@ final class AppModel {
     let mcpTrash = MCPConnectionTrash()
     @ObservationIgnored private let mcpServer = MCPHTTPServer()
     @ObservationIgnored private lazy var mcpBridge = MCPBridge(app: self)
-    var showingMCPLog = false
     private(set) var mcpRunning = false
     private(set) var mcpError: String?
     /// Name/version the connected MCP client reported at `initialize` (Claude Code,
@@ -75,7 +74,6 @@ final class AppModel {
             guard let session = console.session(for: profile.id) else { return }
             session.name = profile.name
             session.colorName = profile.color
-            session.location = self.connections.path(forProfile: profile.id)
         }
         connections.onOrganizerChanged = { [weak self] in self?.syncPlaces() }
 
@@ -521,6 +519,7 @@ final class AppModel {
                 case .data: .data
                 case .diagram: .diagram
                 case .comparison: .comparison
+                case .mcpActivity: .mcpActivity
                 case .redisKeys: .redisKeys
                 }
                 var diagramTable: String?
@@ -610,6 +609,11 @@ final class AppModel {
                 tab.comparison = SchemaComparisonModel(
                     sourceID: session?.id,
                     targetID: saved.comparisonTarget.flatMap { connections.profile(id: $0)?.id })
+                console.tabs.append(tab)
+                restored.append(tab)
+            case .mcpActivity:
+                let tab = QueryTab(title: saved.title)
+                tab.kind = .mcpActivity
                 console.tabs.append(tab)
                 restored.append(tab)
             case .data:
@@ -1184,6 +1188,8 @@ final class AppModel {
             tab.task = Task { await console.refreshDiagram(tab) }
         case .comparison:
             compareSchemas(in: tab)
+        case .mcpActivity:
+            break   // always up to date
         }
     }
 
@@ -1280,7 +1286,7 @@ final class AppModel {
             .compactMap(\.self).joined(separator: ": "))
     }
 
-    var canRefreshActiveTab: Bool { console.activeTab != nil }
+    var canRefreshActiveTab: Bool { console.activeTab.map { $0.kind != .mcpActivity } ?? false }
 
     func runResolved(_ sql: String) {
         guard let tab = pendingRunTab else { return }
@@ -1412,6 +1418,19 @@ final class AppModel {
             }
             await console.openTable(schema: schema, table: table)
         }
+    }
+
+    /// Puts a statement an MCP client ran into a console on the same connection, without
+    /// running it.
+    func openInConsole(_ activity: MCPActivity) {
+        guard activity.isStatement, let profile = activity.profileID.flatMap({ connections.profile(id: $0) }) else { return }
+        console.addTab(boundTo: ensureSession(profile: profile))
+        console.activeTab?.sql = activity.detail
+    }
+
+    /// The engine a statement was written for, to colour it by.
+    func dialect(ofProfile id: UUID?) -> SQLSyntax? {
+        id.flatMap { connections.profile(id: $0) }?.kind.dialect.syntax
     }
 
     func addRowToActiveTab() {
@@ -1710,7 +1729,7 @@ final class AppModel {
             enabled: canExportResult) { self.exportResult(format: .csv) }
         add("export-json", String(localized: "Export Result as JSON…"), nil, "curlybraces",
             enabled: canExportResult) { self.exportResult(format: .json) }
-        add("mcp", String(localized: "MCP Activity…"), nil, "sparkles") { self.showingMCPLog = true }
+        add("mcp", String(localized: "MCP Activity…"), nil, "sparkles") { self.console.openMCPActivity() }
         return commands
     }
 

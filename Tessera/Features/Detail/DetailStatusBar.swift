@@ -7,6 +7,7 @@ import DBKit
 struct DetailStatusBar: View {
     @Bindable var model: QueryConsoleModel
     let jobs: BackgroundJobsModel
+    let mcp: MCPActivitySource
     var isReadOnly: Bool
     /// Grid row density; compact matches a terminal, comfortable breathes. Shared
     /// via the `tessera.gridDensity` key with the results grid and the Appearance
@@ -128,6 +129,7 @@ struct DetailStatusBar: View {
             // restores — lives here rather than in whichever tab happened to start
             // it, because it keeps running after you switch away.
             BackgroundJobsIndicator(jobs: jobs)
+            MCPActivityIndicator(source: mcp)
             if model.activeTab?.result != nil {
                 Button { gridComfortable.toggle() } label: {
                     Label("Row Density",

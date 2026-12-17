@@ -164,7 +164,7 @@ struct TesseraCommands: Commands {
             Button("Compare Schemas…") { app.openComparison() }
             Button("Query History") { app.showHistory() }
                 .keyboardShortcut("y")
-            Button("MCP Activity…") { app.showingMCPLog = true }
+            Button("MCP Activity") { app.console.openMCPActivity() }
 
             Divider()
 

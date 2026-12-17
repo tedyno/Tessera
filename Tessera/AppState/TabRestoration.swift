@@ -5,7 +5,7 @@ import DBPersistence
 /// no live connections, just the shape. Queries don't re-run on restore; a
 /// restored tab loads its data on the first explicit Run/Refresh.
 struct SavedTab: Codable, Equatable {
-    enum Kind: String, Codable { case console, data, diagram, comparison, redisKeys }
+    enum Kind: String, Codable { case console, data, diagram, comparison, mcpActivity, redisKeys }
 
     struct SavedSortKey: Codable, Equatable { var column: String; var ascending: Bool }
 

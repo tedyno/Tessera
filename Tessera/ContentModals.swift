@@ -112,10 +112,6 @@ private struct ContentModals: ViewModifier {
                                  onCancel: { app.pendingParameterRun = nil })
                 .tesseraModalBackground()
         }
-        .sheet(isPresented: $app.showingMCPLog) {
-            MCPAuditView(app: app)
-                .tesseraModalBackground()
-        }
         // An unreadable profiles file leaves the app with no connections. Saying so
         // loudly matters: silence looks like "they're gone", and the user might
         // start recreating them over a file that is merely damaged.

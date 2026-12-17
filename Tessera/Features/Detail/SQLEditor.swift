@@ -279,7 +279,7 @@ struct SQLEditor: NSViewRepresentable {
             storage.setAttributes([.foregroundColor: NSColor.textColor, .font: SQLEditor.font], range: range)
             for span in SQLHighlighter.spans(of: string, in: range, syntax: syntax) {
                 let shown = NSIntersectionRange(span.range, range)
-                storage.addAttribute(.foregroundColor, value: Self.color(of: span.kind), range: shown)
+                storage.addAttribute(.foregroundColor, value: SQLColors.color(of: span.kind), range: shown)
             }
             storage.endEditing()
             highlightedRange = range
@@ -403,13 +403,5 @@ struct SQLEditor: NSViewRepresentable {
         /// without touching the rest of the document.
         private var tintedRange: NSRange?
 
-        private static func color(of kind: SQLHighlighter.Kind) -> NSColor {
-            switch kind {
-            case .keyword: .systemPink
-            case .string: .systemRed
-            case .number: .systemBlue
-            case .comment: .secondaryLabelColor
-            }
-        }
     }
 }

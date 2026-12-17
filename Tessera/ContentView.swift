@@ -32,7 +32,19 @@ struct ContentView: View {
                         choose: { app.chooseForComparison($0, isSource: $1, in: $2) },
                         swap: { app.swapComparison(in: $0) },
                         compare: { app.compareSchemas(in: $0) },
-                        openScript: { app.openComparisonScript(in: $0, objects: $1) }))
+                        openScript: { app.openComparisonScript(in: $0, objects: $1) }),
+                       mcp: MCPActivitySource(
+                        audit: app.mcpAudit,
+                        approvals: app.mcpApprovals,
+                        isServerRunning: app.mcpRunning,
+                        serverError: app.mcpError,
+                        name: { app.connectionTitle(ofProfile: $0) },
+                        path: { id in
+                            app.connections.profile(id: id).map { app.connections.path(forProfile: id) + [$0.name] }
+                        },
+                        syntax: { app.dialect(ofProfile: $0) },
+                        open: { app.console.openMCPActivity() },
+                        openInConsole: { app.openInConsole($0) }))
         }
         .animation(.smooth(duration: 0.25), value: app.columnVisibility)
         .coordinateSpace(name: "contentRow")

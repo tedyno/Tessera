@@ -42,6 +42,8 @@ final class QueryTab: Identifiable {
     /// one schema (canvas, no SQL at all), or a comparison of two schemas.
     enum Kind: Equatable {
         case console, data, diagram, comparison
+        /// What MCP clients are running; belongs to no connection.
+        case mcpActivity
         /// Redis key browser: SCAN pattern + paged key list (no SQL editor).
         case redisKeys
 
@@ -53,6 +55,7 @@ final class QueryTab: Identifiable {
             case .data: "tablecells"
             case .diagram: "point.3.connected.trianglepath.dotted"
             case .comparison: "arrow.left.arrow.right"
+            case .mcpActivity: "sparkles"
             case .redisKeys: "key"
             }
         }
@@ -61,7 +64,7 @@ final class QueryTab: Identifiable {
         var hasResults: Bool {
             switch self {
             case .console, .data, .redisKeys: true
-            case .diagram, .comparison: false
+            case .diagram, .comparison, .mcpActivity: false
             }
         }
     }
@@ -472,6 +475,8 @@ final class QueryTab: Identifiable {
             copy.sortOrder = sortOrder
         case .comparison:
             copy.comparison = comparison?.duplicated()
+        case .mcpActivity:
+            break
         case .diagram:
             if let diagram {
                 let namespace = SchemaNamespace(name: diagram.schemaName, tables: diagram.entities)

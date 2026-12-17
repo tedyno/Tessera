@@ -931,6 +931,15 @@ final class QueryConsoleModel {
         activate(tab)
     }
 
+    /// Shows the MCP activity; one tab of it is enough.
+    func openMCPActivity() {
+        if let open = tabs.first(where: { $0.kind == .mcpActivity }) { return activate(open) }
+        let tab = QueryTab(title: String(localized: "MCP Activity"))
+        tab.kind = .mcpActivity
+        tabs.append(tab)
+        activate(tab)
+    }
+
     private func focus(_ diagram: DiagramModel?) {
         guard let diagram, case .table(let table) = diagram.scope,
               diagram.entitiesByName[table] != nil else { return }
@@ -966,7 +975,7 @@ final class QueryConsoleModel {
         case .console:
             guard result.isTruncated, let sql = tab.resultSQL, !pipeline(for: tab).mayWrite(sql) else { return nil }
             return runnable(sql, in: tab)
-        case .diagram, .comparison, .redisKeys: return nil
+        case .diagram, .comparison, .mcpActivity, .redisKeys: return nil
         }
     }
 

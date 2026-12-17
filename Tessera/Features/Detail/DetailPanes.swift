@@ -13,6 +13,7 @@ struct PaneEnv {
     var focusTrigger: Int
     var onNewConnection: () -> Void
     var comparison: ComparisonActions
+    var mcp: MCPActivitySource
     var showingHistory: Binding<Bool>
     var showingSaveQuery: Binding<Bool>
     var saveQueryTitle: Binding<String>
@@ -46,6 +47,7 @@ struct PaneTreeView: View {
                      canClosePane: model.workspace.groups.count > 1,
                      onNewConnection: env.onNewConnection,
                      comparison: env.comparison,
+                     mcp: env.mcp,
                      drag: env.tabDrag)
         } else {
             SplitView(model: model, node: node, env: env)

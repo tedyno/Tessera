@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import DBKit
 
 /// Blocks an MCP request until the user approves it in the app. A request that is
 /// never answered times out rather than pinning the connection open forever.
@@ -32,14 +33,14 @@ final class MCPApprovals {
 
         var isApproved: Bool { self == .approved }
 
-        /// Short label for the audit log.
-        var auditLabel: String {
+        /// How the activity log puts it, nil for a yes.
+        var refusal: MCPActivity.Refusal? {
             switch self {
-            case .approved: "approved"
-            case .declined: "declined"
-            case .busy: "not shown — another approval was open"
-            case .timedOut: "timed out"
-            case .withdrawn: "withdrawn — the client hung up"
+            case .approved: nil
+            case .declined: .declined
+            case .busy: .busy
+            case .timedOut: .timedOut
+            case .withdrawn: .withdrawn
             }
         }
 
@@ -79,14 +80,14 @@ final class MCPApprovals {
     }
 
     /// Per-connection "allow without asking" windows the user granted explicitly.
-    @ObservationIgnored private var autoApproved: [UUID: (kind: Kind, until: Date)] = [:]
+    private var autoApproved: [UUID: (kind: Kind, until: Date)] = [:]
 
     /// Seconds before an unanswered prompt is treated as a refusal.
     static let timeout: Duration = .seconds(60)
     /// How long "Allow for a while" suppresses further prompts on that connection.
     static let autoApproveWindow: TimeInterval = 5 * 60
 
-    private func isAutoApproved(_ kind: Kind, _ profileID: UUID) -> Bool {
+    func isAutoApproved(_ kind: Kind, _ profileID: UUID) -> Bool {
         guard let window = autoApproved[profileID] else { return false }
         guard window.until > Date() else {
             autoApproved[profileID] = nil
@@ -145,11 +146,18 @@ final class MCPApprovals {
     func approveForAWhile() {
         if let request = waiters.first?.request {
             autoApproved[request.profileID] = (request.kind, Date().addingTimeInterval(Self.autoApproveWindow))
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(Self.autoApproveWindow))
+                self?.autoApproved = self?.autoApproved.filter { $0.value.until > Date() } ?? [:]
+            }
         }
         resolve(.approved)
     }
 
-    /// Cancels every auto-approve window (shown as a way back out in the audit view).
+    /// Whether some connection is let through for now without asking.
+    var isLettingThrough: Bool { !autoApproved.isEmpty }
+
+    /// Asks about everything again, the way out of "Allow for 5 min".
     func revokeAutoApprovals() { autoApproved.removeAll() }
 
     private func resolve(_ outcome: Outcome) {
@@ -167,32 +175,30 @@ final class MCPApprovals {
     }
 }
 
-/// A rolling record of what MCP did, so the server is never a black box.
+/// A rolling record of what MCP does, so the server is never a black box. In memory only:
+/// statements can hold anything, and nobody asked for them to be kept.
 @MainActor
 @Observable
 final class MCPAuditLog {
-    struct Entry: Identifiable {
-        let id = UUID()
-        let date = Date()
-        let tool: String
-        let connection: String
-        let detail: String
-        let outcome: String
-        /// Which MCP client made the call, as it identified itself.
-        let client: String
-    }
-
-    private(set) var entries: [Entry] = []
-    private let limit = 200
+    private(set) var log = MCPActivityLog()
 
     /// Name of the connected client, stamped onto every entry.
     var client = String(localized: "An MCP client")
 
-    func record(tool: String, connection: String, detail: String, outcome: String) {
-        entries.insert(Entry(tool: tool, connection: connection, detail: detail,
-                             outcome: outcome, client: client), at: 0)
-        if entries.count > limit { entries.removeLast(entries.count - limit) }
+    /// Enters a request before it is carried out, so it can be seen while it runs.
+    func begin(tool: String, connection: String, profileID: UUID?, detail: String, isStatement: Bool = false,
+               isWrite: Bool = false, isUnattended: Bool = false, needsApproval: Bool = false) -> UUID {
+        let activity = MCPActivity(tool: tool, connection: connection, profileID: profileID, detail: detail,
+                                   isStatement: isStatement, isWrite: isWrite, isUnattended: isUnattended,
+                                   needsApproval: needsApproval, client: client, requestedAt: Date())
+        log.add(activity)
+        return activity.id
     }
 
-    func clear() { entries.removeAll() }
+    /// The user said yes.
+    func start(_ id: UUID) { log.start(id, at: Date()) }
+
+    func end(_ id: UUID, _ outcome: MCPActivity.Outcome) { log.end(id, outcome, at: Date()) }
+
+    func clear() { log.clear() }
 }

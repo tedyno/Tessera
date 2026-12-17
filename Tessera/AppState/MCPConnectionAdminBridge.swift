@@ -168,8 +168,8 @@ extension MCPBridge {
 
     /// These tools never prompt, so the audit log is the only record that they ran.
     private func audit(_ tool: String, _ connection: String, _ detail: String) {
-        app.mcpAudit.record(tool: tool, connection: connection, detail: detail,
-                            outcome: "done (no approval required)")
+        let entry = app.mcpAudit.begin(tool: tool, connection: connection, profileID: nil, detail: detail, isUnattended: true)
+        app.mcpAudit.end(entry, .done)
     }
 
     private func existingProfile(_ id: String) throws -> ConnectionProfile {

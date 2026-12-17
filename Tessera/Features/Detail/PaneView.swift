@@ -21,6 +21,7 @@ struct PaneView: View {
     var canClosePane: Bool
     var onNewConnection: () -> Void
     var comparison: ComparisonActions
+    var mcp: MCPActivitySource
     /// Shared tab-drag state, one instance for the whole detail area.
     var drag: TabDragState
 
@@ -77,6 +78,8 @@ struct PaneView: View {
                                onRefresh: { Task { await model.refreshDiagram(tab) } })
             } else if tab.kind == .comparison, let model = tab.comparison {
                 SchemaComparisonView(tab: tab, model: model, connections: connectionOptions, actions: comparison)
+            } else if tab.kind == .mcpActivity {
+                MCPActivityView(tab: tab, source: mcp)
             } else {
                 VStack(spacing: 0) {
                     if tab.kind == .data {

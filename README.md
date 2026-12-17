@@ -164,8 +164,8 @@ It is **off by default**, and access is layered so that nothing happens by accid
 
 The server binds to `127.0.0.1` only, requires a bearer token, and refuses any request
 carrying an `Origin` header, so a web page cannot drive it. Passwords are never exposed over
-MCP, and MCP cannot choose where an export is written. **Query ▸ MCP Activity** shows a live
-log of everything a client has done.
+MCP, and MCP cannot choose where an export is written. **Query ▸ MCP Activity** shows
+every query a client runs from the moment it starts, and the status bar names the one running now.
 
 ### Letting the safe tools run without a prompt
 
