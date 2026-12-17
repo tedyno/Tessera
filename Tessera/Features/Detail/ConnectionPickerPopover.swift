@@ -71,6 +71,10 @@ struct ConnectionPickerPopover: View {
                             .id(index)
                             .contentShape(Rectangle())
                             .onTapGesture { choose(option) }
+                            // A tap gesture alone can't be reached by VoiceOver.
+                            .accessibilityElement(children: .combine)
+                            .accessibilityAddTraits(index == selection ? [.isButton, .isSelected] : .isButton)
+                            .accessibilityAction { choose(option) }
                     }
                 }
                 .padding(.vertical, 4)
