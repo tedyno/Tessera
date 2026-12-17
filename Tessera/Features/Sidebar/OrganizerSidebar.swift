@@ -23,6 +23,7 @@ struct OrganizerSidebar: View {
     var onExport: (UUID) -> Void = { _ in }
     var onImport: (UUID) -> Void = { _ in }
     var onNewQueryTab: (UUID) -> Void = { _ in }
+    var onCompareSchema: (UUID) -> Void = { _ in }
     var connectionDot: (UUID) -> ConnectionDot = { _ in .none }
     var statusVersion: Int = 0
     /// Disconnects every live connection at once.
@@ -63,6 +64,7 @@ struct OrganizerSidebar: View {
             onExport: onExport,
             onImport: onImport,
             onNewQueryTab: onNewQueryTab,
+            onCompareSchema: onCompareSchema,
             onSetMCPAccess: { profileIDs, level in model.setMCPAccess(level, profileIDs: profileIDs) },
             onSetReadOnly: { profileIDs, readOnly in model.setReadOnly(readOnly, profileIDs: profileIDs) },
             onOpenMCPSettings: {

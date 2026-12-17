@@ -161,6 +161,7 @@ struct TesseraCommands: Commands {
             Button("Refresh Schema") { app.refreshSchema() }
                 .keyboardShortcut("r", modifiers: [.option, .command])
                 .disabled(!app.isConnected)
+            Button("Compare Schemas…") { app.openComparison() }
             Button("Query History") { app.showHistory() }
                 .keyboardShortcut("y")
             Button("MCP Activity…") { app.showingMCPLog = true }

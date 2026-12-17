@@ -35,6 +35,7 @@ struct DetailView: View {
     var onSelectConnection: (UUID) -> Void = { _ in }
     /// Opens the New Connection sheet (empty state on a fresh install).
     var onNewConnection: () -> Void = { }
+    var comparison: ComparisonActions
 
     /// Owns the tab drag for this window's detail area; handed to every pane
     /// through `PaneEnv`.
@@ -53,6 +54,7 @@ struct DetailView: View {
                 onExportResult: onExportResult,
                 focusTrigger: focusTrigger,
                 onNewConnection: onNewConnection,
+                comparison: comparison,
                 showingHistory: $showingHistory,
                 showingSaveQuery: $showingSaveQuery,
                 saveQueryTitle: $saveQueryTitle,

@@ -20,6 +20,7 @@ struct PaneView: View {
     @Binding var saveQueryTitle: String
     var canClosePane: Bool
     var onNewConnection: () -> Void
+    var comparison: ComparisonActions
     /// Shared tab-drag state, one instance for the whole detail area.
     var drag: TabDragState
 
@@ -74,6 +75,8 @@ struct PaneView: View {
                                    model.openDiagram(schema: diagram.schemaName, on: tab.session)
                                },
                                onRefresh: { Task { await model.refreshDiagram(tab) } })
+            } else if tab.kind == .comparison, let model = tab.comparison {
+                SchemaComparisonView(tab: tab, model: model, connections: connectionOptions, actions: comparison)
             } else {
                 VStack(spacing: 0) {
                     if tab.kind == .data {

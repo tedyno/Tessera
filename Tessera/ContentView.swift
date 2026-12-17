@@ -26,7 +26,13 @@ struct ContentView: View {
                        onRunHistory: { app.runHistoryEntry($0) },
                        connectionOptions: app.connectionOptions,
                        onSelectConnection: { app.selectConnection($0) },
-                       onNewConnection: { app.newConnection() })
+                       onNewConnection: { app.newConnection() },
+                       comparison: ComparisonActions(
+                        options: { app.comparisonOptions(with: $0) },
+                        choose: { app.chooseForComparison($0, isSource: $1, in: $2) },
+                        swap: { app.swapComparison(in: $0) },
+                        compare: { app.compareSchemas(in: $0) },
+                        openScript: { app.openComparisonScript(in: $0, objects: $1) }))
         }
         .animation(.smooth(duration: 0.25), value: app.columnVisibility)
         .coordinateSpace(name: "contentRow")
@@ -170,6 +176,7 @@ private struct OrganizerSidebarColumn: View {
                 onExport: { app.exportConnection(profileID: $0) },
                 onImport: { app.importConnection(profileID: $0) },
                 onNewQueryTab: { app.newQueryTab(profileID: $0) },
+                onCompareSchema: { app.openComparison(profileID: $0) },
                 connectionDot: { app.connectionDot(profileID: $0) },
                 statusVersion: app.sessionStatusVersion,
                 onDisconnectAll: { app.disconnectAll() },

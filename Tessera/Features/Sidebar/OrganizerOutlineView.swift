@@ -175,6 +175,7 @@ struct OrganizerOutlineView: NSViewRepresentable {
     var onImport: (UUID) -> Void = { _ in }
     /// Opens a query tab bound to a connection (⌘T from its context menu).
     var onNewQueryTab: (UUID) -> Void = { _ in }
+    var onCompareSchema: (UUID) -> Void = { _ in }
     /// Sets the MCP access level of the given profiles (one connection, a whole
     /// container's contents, or a multi-selection).
     var onSetMCPAccess: ([UUID], MCPAccessLevel) -> Void = { _, _ in }
@@ -308,6 +309,7 @@ struct OrganizerOutlineView: NSViewRepresentable {
         coordinator.onExport = onExport
         coordinator.onImport = onImport
         coordinator.onNewQueryTab = onNewQueryTab
+        coordinator.onCompareSchema = onCompareSchema
         coordinator.onSetMCPAccess = onSetMCPAccess
         coordinator.onSetReadOnly = onSetReadOnly
         coordinator.onOpenMCPSettings = onOpenMCPSettings
@@ -343,6 +345,7 @@ struct OrganizerOutlineView: NSViewRepresentable {
         var onExport: (UUID) -> Void = { _ in }
         var onImport: (UUID) -> Void = { _ in }
         var onNewQueryTab: (UUID) -> Void = { _ in }
+        var onCompareSchema: (UUID) -> Void = { _ in }
         var onSetMCPAccess: ([UUID], MCPAccessLevel) -> Void = { _, _ in }
         var onSetReadOnly: ([UUID], Bool) -> Void = { _, _ in }
         var onOpenMCPSettings: () -> Void = { }
@@ -956,6 +959,9 @@ struct OrganizerOutlineView: NSViewRepresentable {
                     add(menu, String(localized: "Export…"), #selector(actionExport), item)
                     add(menu, String(localized: "Import…"), #selector(actionImport), item)
                 }
+                if kind?.isKeyValue != true {
+                    add(menu, String(localized: "Compare Schema With…"), #selector(actionCompareSchema), item)
+                }
                 add(menu, String(localized: "Edit…"), #selector(actionEdit), item)
                 let duplicate = add(menu, String(localized: "Duplicate…"), #selector(actionDuplicate), item)
                 duplicate.keyEquivalent = "d"
@@ -1227,6 +1233,9 @@ struct OrganizerOutlineView: NSViewRepresentable {
 
         @objc private func actionNewQueryTab(_ sender: NSMenuItem) {
             if let profileID = profileID(from: sender) { onNewQueryTab(profileID) }
+        }
+        @objc private func actionCompareSchema(_ sender: NSMenuItem) {
+            if let profileID = profileID(from: sender) { onCompareSchema(profileID) }
         }
         @objc private func actionNewConnection(_ sender: NSMenuItem) {
             onNewConnection((sender.representedObject as? OrganizerItem)?.id)

@@ -5,7 +5,7 @@ import DBPersistence
 /// no live connections, just the shape. Queries don't re-run on restore; a
 /// restored tab loads its data on the first explicit Run/Refresh.
 struct SavedTab: Codable, Equatable {
-    enum Kind: String, Codable { case console, data, diagram, redisKeys }
+    enum Kind: String, Codable { case console, data, diagram, comparison, redisKeys }
 
     struct SavedSortKey: Codable, Equatable { var column: String; var ascending: Bool }
 
@@ -22,6 +22,8 @@ struct SavedTab: Codable, Equatable {
     var pageLimit: Int
     var diagramSchema: String?
     var diagramTable: String?
+    /// The other connection of a comparison; `profileID` is its source.
+    var comparisonTarget: UUID?
 }
 
 /// The tiling layout, serialised: a leaf lists tab indices into the document's

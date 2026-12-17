@@ -170,6 +170,10 @@ final class QueryConsoleModel {
     func forgetSession(profileID: UUID) {
         guard let session = session(for: profileID) else { return }
         closeTabs(Set(tabs.filter { $0.session === session }.map(\.id)), confirmed: true)
+        for tab in tabs where tab.comparison?.targetID == profileID {
+            tab.stop()
+            tab.comparison?.targetID = nil
+        }
         if currentSession === session { currentSession = nil }
         sessions.removeAll { $0 === session }
         Task { await session.close() }
@@ -917,6 +921,16 @@ final class QueryConsoleModel {
         activate(tab)
     }
 
+    /// Opens a comparison of two connections' schemas; `source` may still be unchosen.
+    func openComparison(source: UUID?, session: ConnectionSession?) {
+        let tab = QueryTab(title: String(localized: "Compare Schemas"))
+        tab.kind = .comparison
+        tab.session = session
+        tab.comparison = SchemaComparisonModel(sourceID: source)
+        tabs.append(tab)
+        activate(tab)
+    }
+
     private func focus(_ diagram: DiagramModel?) {
         guard let diagram, case .table(let table) = diagram.scope,
               diagram.entitiesByName[table] != nil else { return }
@@ -952,7 +966,7 @@ final class QueryConsoleModel {
         case .console:
             guard result.isTruncated, let sql = tab.resultSQL, !pipeline(for: tab).mayWrite(sql) else { return nil }
             return runnable(sql, in: tab)
-        case .diagram, .redisKeys: return nil
+        case .diagram, .comparison, .redisKeys: return nil
         }
     }
 
@@ -1114,7 +1128,7 @@ final class QueryConsoleModel {
     /// survives each refresh (its bar is visible, unlike the stale-filter case a
     /// manual run clears).
     func setAutoRefresh(_ tab: QueryTab, interval: TimeInterval?) {
-        guard tab.kind != .diagram else { return }
+        guard tab.kind.hasResults else { return }
         tab.autoRefreshTask?.cancel()
         tab.autoRefreshTask = nil
         tab.autoRefreshInterval = interval

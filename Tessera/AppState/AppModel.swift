@@ -480,7 +480,7 @@ final class AppModel {
     // disconnected tab reconnects on run.
     var canRun: Bool {
         guard let tab = console.activeTab, tab.session != nil, !tab.isRunning,
-              tab.kind != .diagram else { return false }
+              tab.kind.hasResults else { return false }
         return console.status != .connecting
     }
     var isRunning: Bool { console.activeTab?.isRunning ?? false }
@@ -516,12 +516,13 @@ final class AppModel {
                 case .console: .console
                 case .data: .data
                 case .diagram: .diagram
+                case .comparison: .comparison
                 case .redisKeys: .redisKeys
                 }
                 var diagramTable: String?
                 if case .table(let table)? = tab.diagram?.scope { diagramTable = table }
                 return SavedTab(kind: kind,
-                                profileID: tab.session?.id,
+                                profileID: tab.comparison?.sourceID ?? tab.session?.id,
                                 title: tab.title,
                                 sql: tab.sql,
                                 dataSchema: tab.dataSchema,
@@ -534,7 +535,8 @@ final class AppModel {
                                 },
                                 pageLimit: tab.pageLimit,
                                 diagramSchema: tab.diagram?.schemaName,
-                                diagramTable: diagramTable)
+                                diagramTable: diagramTable,
+                                comparisonTarget: tab.comparison?.targetID)
             },
             activeIndex: console.tabs.firstIndex(where: { $0.id == console.activeTabID }),
             layout: encodePane(console.workspace.root))
@@ -597,6 +599,15 @@ final class AppModel {
                 let before = console.tabs.count
                 console.openDiagram(schema: schema, scope: scope, on: session)
                 restored.append(console.tabs.count > before ? console.tabs.last : nil)
+            case .comparison:
+                let tab = QueryTab(title: saved.title)
+                tab.session = session
+                tab.kind = .comparison
+                tab.comparison = SchemaComparisonModel(
+                    sourceID: session?.id,
+                    targetID: saved.comparisonTarget.flatMap { connections.profile(id: $0)?.id })
+                console.tabs.append(tab)
+                restored.append(tab)
             case .data:
                 let tab = QueryTab(title: saved.title, sql: saved.sql)
                 tab.session = session
@@ -1047,7 +1058,7 @@ final class AppModel {
     }
 
     func runActiveQuery() {
-        guard let tab = console.activeTab, tab.kind != .diagram, !tab.isRunning else { return }
+        guard let tab = console.activeTab, tab.kind.hasResults, !tab.isRunning else { return }
         if tab.hasEdits {
             confirming(tab, warnings: [], writes: true) { [console] in
                 tab.task = Task { await console.commitEdits(tab) }
@@ -1136,7 +1147,102 @@ final class AppModel {
             tab.task = Task { await console.reloadRedisKeys(tab) }
         case .diagram:
             tab.task = Task { await console.refreshDiagram(tab) }
+        case .comparison:
+            compareSchemas(in: tab)
         }
+    }
+
+    // MARK: Comparing schemas
+
+    /// Opens a comparison that starts from a connection, or from the one in use.
+    func openComparison(profileID: UUID? = nil) {
+        let candidate = profileID ?? console.currentProfileID
+        let profile = candidate.flatMap { connections.profile(id: $0) }.flatMap { $0.kind.isKeyValue ? nil : $0 }
+        console.openComparison(source: profile?.id, session: profile.map { ensureSession(profile: $0) })
+    }
+
+    /// The connections the source can be compared with, or any SQL one while it's unchosen.
+    func comparisonOptions(with other: UUID?) -> [ConnectionOption] {
+        let kind = other.flatMap { connections.profile(id: $0)?.kind }
+        return connections.profiles.filter { profile in
+            profile.id != other && (kind.map { profile.kind.isComparable(with: $0) } ?? !profile.kind.isKeyValue)
+        }.map { ConnectionOption(id: $0.id, name: $0.name, path: connections.path(forProfile: $0.id)) }
+    }
+
+    /// Chooses a side of a comparison. The tab belongs to its source.
+    func chooseForComparison(_ profileID: UUID, isSource: Bool, in tab: QueryTab) {
+        guard let comparison = tab.comparison, let profile = connections.profile(id: profileID) else { return }
+        tab.stop()
+        if isSource {
+            comparison.sourceID = profileID
+            bind(tab, to: profile)
+            // What was chosen against another engine no longer fits.
+            if let target = comparison.targetID.flatMap({ connections.profile(id: $0) }),
+               target.id == profileID || !target.kind.isComparable(with: profile.kind) {
+                comparison.targetID = nil
+            }
+        } else {
+            comparison.targetID = profileID
+        }
+    }
+
+    func swapComparison(in tab: QueryTab) {
+        guard let comparison = tab.comparison else { return }
+        tab.stop()
+        comparison.swap()
+        if let source = comparison.sourceID.flatMap({ connections.profile(id: $0) }) { bind(tab, to: source) }
+    }
+
+    /// Moves a comparison tab over to its source, and the schema tree with it.
+    private func bind(_ tab: QueryTab, to source: ConnectionProfile) {
+        let session = ensureSession(profile: source)
+        tab.session = session
+        if console.activeTabID == tab.id { console.selectSession(session) }
+    }
+
+    func compareSchemas(in tab: QueryTab) {
+        guard let comparison = tab.comparison, comparison.isReadyToCompare, !tab.isRunning else { return }
+        tab.isRunning = true
+        tab.task = Task {
+            await comparison.compare { try await self.comparisonSession($0) }
+            tab.isRunning = false
+        }
+    }
+
+    /// Opens the script that makes the target match as a console on the target. Running
+    /// it is up to the user.
+    func openComparisonScript(in tab: QueryTab, objects: Set<String>? = nil) {
+        guard let comparison = tab.comparison, !tab.isRunning,
+              let source = comparison.sourceID.flatMap({ connections.profile(id: $0) }),
+              let target = comparison.targetID.flatMap({ connections.profile(id: $0) }) else { return }
+        tab.isRunning = true
+        tab.task = Task {
+            let script = await comparison.script(objects: objects, sourceName: ensureSession(profile: source).qualifiedName,
+                                                 targetName: ensureSession(profile: target).qualifiedName) {
+                try await self.comparisonSession($0)
+            }
+            tab.isRunning = false
+            guard let script else { return }
+            console.addTab(boundTo: ensureSession(profile: target))
+            console.activeTab?.sql = script
+        }
+    }
+
+    private func comparisonSession(_ profileID: UUID) async throws -> ConnectionSession {
+        // Connecting doesn't stop when its caller is cancelled, so it isn't waited for
+        // directly: Stop has to work meanwhile.
+        let (outcomes, outcome) = AsyncStream.makeStream(of: ConnectionSession?.self)
+        Task {
+            outcome.yield(await ensureSessionReady(profileID: profileID))
+            outcome.finish()
+        }
+        var connected: ConnectionSession?
+        for await session in outcomes { connected = session }
+        try Task.checkCancellation()
+        if let connected { return connected }
+        let session = console.session(for: profileID)
+        throw ConnectionUnavailable(message: [session?.qualifiedName, session?.errorMessage ?? String(localized: "Not connected")]
+            .compactMap(\.self).joined(separator: ": "))
     }
 
     var canRefreshActiveTab: Bool { console.activeTab != nil }
@@ -1150,7 +1256,7 @@ final class AppModel {
 
     var canExplain: Bool {
         guard let tab = console.activeTab, let session = tab.session, !tab.isRunning,
-              tab.kind != .diagram,
+              tab.kind.hasResults,
               session.pipeline.supportsExplain else { return false }
         // Running anything replaces the result and clears pending edits — don't let
         // a reflexive ⌘E eat unsaved changes.
@@ -1554,6 +1660,7 @@ final class AppModel {
         add("focus-editor", String(localized: "Focus Editor"), "⌘L", "text.cursor") { self.focusEditor() }
         add("refresh", String(localized: "Refresh Schema"), "⌘R", "arrow.clockwise",
             enabled: isConnected) { self.refreshSchema() }
+        add("compare", String(localized: "Compare Schemas…"), nil, "arrow.left.arrow.right") { self.openComparison() }
         add("history", String(localized: "Query History"), "⌘Y", "clock.arrow.circlepath") { self.showHistory() }
         add("open-sql", String(localized: "Open SQL File…"), "⌘O", "doc") { self.openSQLFile() }
         add("run-sql", String(localized: "Run SQL File…"), "⇧⌘R", "doc.badge.gearshape",

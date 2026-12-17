@@ -48,6 +48,8 @@ which the whole picture is assembled.
   headers, an adjustable row limit, paging ("Load more") and total row counts.
 - **Schema editing** — add, rename, retype and drop columns, indexes and tables, with the
   generated DDL shown before it runs.
+- **Schema comparison** — see how two connections differ, staging and production say, and
+  open a script that brings one in line with the other. Nothing runs until you run it.
 - **Export** a table, a schema or the whole database through `pg_dump` / `mysqldump` /
   `mariadb-dump` — with
   structure/data, DROP/CREATE options, INSERT-statement or custom format, and **gzip** so

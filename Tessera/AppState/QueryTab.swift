@@ -38,10 +38,10 @@ struct PendingChange: Identifiable {
 @Observable
 final class QueryTab: Identifiable {
     /// A tab is a SQL console (editor + result), a data view opened from the
-    /// schema tree (grid + filter + pagination, no SQL editor), or an ER
-    /// diagram of one schema (canvas, no SQL at all).
+    /// schema tree (grid + filter + pagination, no SQL editor), an ER diagram of
+    /// one schema (canvas, no SQL at all), or a comparison of two schemas.
     enum Kind: Equatable {
-        case console, data, diagram
+        case console, data, diagram, comparison
         /// Redis key browser: SCAN pattern + paged key list (no SQL editor).
         case redisKeys
 
@@ -52,7 +52,16 @@ final class QueryTab: Identifiable {
             case .console: "terminal"
             case .data: "tablecells"
             case .diagram: "point.3.connected.trianglepath.dotted"
+            case .comparison: "arrow.left.arrow.right"
             case .redisKeys: "key"
+            }
+        }
+
+        /// Whether the tab runs something whose rows land in a grid.
+        var hasResults: Bool {
+            switch self {
+            case .console, .data, .redisKeys: true
+            case .diagram, .comparison: false
             }
         }
     }
@@ -98,6 +107,8 @@ final class QueryTab: Identifiable {
     var kind: Kind = .console
     /// ER-diagram state (only used when `kind == .diagram`).
     var diagram: DiagramModel?
+    /// Only used when `kind == .comparison`.
+    var comparison: SchemaComparisonModel?
     /// Data-view source table and paging state (only used when `kind == .data`).
     var dataSchema: String?
     var dataTable: String?
@@ -459,6 +470,8 @@ final class QueryTab: Identifiable {
             copy.pageLimit = pageLimit
             copy.totalRows = totalRows
             copy.sortOrder = sortOrder
+        case .comparison:
+            copy.comparison = comparison?.duplicated()
         case .diagram:
             if let diagram {
                 let namespace = SchemaNamespace(name: diagram.schemaName, tables: diagram.entities)
