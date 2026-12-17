@@ -179,14 +179,13 @@ struct MCPActivityStatus: View {
                 if let startedAt = entry.startedAt { Text(startedAt, style: .timer).monospacedDigit() }
             }
         case .ended(let outcome):
-            HStack(spacing: 6) {
-                text(outcome).textSelection(.enabled)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                text(outcome).foregroundStyle(tint(outcome)).textSelection(.enabled)
                 if let duration = entry.duration {
                     Text(Duration.seconds(duration), format: .units(allowed: [.minutes, .seconds, .milliseconds], width: .narrow))
-                        .monospacedDigit().foregroundStyle(.tertiary)
+                        .monospacedDigit().foregroundStyle(.secondary)
                 }
             }
-            .foregroundStyle(tint(outcome))
         }
     }
 
