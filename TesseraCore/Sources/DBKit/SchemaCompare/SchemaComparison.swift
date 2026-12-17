@@ -279,7 +279,7 @@ public struct SchemaComparison: Sendable, Equatable {
             case .partitioning: .partitioning
             case .storageEngine: .storageEngine
             case .collation: .collation
-            case .settings, nil: .settings
+            case .settings, .viewSecurity, .checkOption, nil: .settings
             }
             items.append(Item(kind: kind, name: "", change: change(left, right), source: left?.value, target: right?.value))
         }

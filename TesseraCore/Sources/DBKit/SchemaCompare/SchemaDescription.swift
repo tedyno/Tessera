@@ -157,7 +157,12 @@ public struct SchemaDescription: Sendable, Equatable {
     }
 
     public struct Option: Sendable, Equatable {
-        public enum Kind: Sendable, Hashable { case partitioning, storageEngine, collation, settings }
+        public enum Kind: Sendable, Hashable {
+            case partitioning, storageEngine, collation, settings
+            /// MySQL: whose rights a view runs with, and what may be written through it.
+            /// Only when they aren't the default.
+            case viewSecurity, checkOption
+        }
 
         public var kind: Kind
         public var value: String

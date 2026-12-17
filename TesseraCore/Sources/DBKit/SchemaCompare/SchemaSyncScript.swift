@@ -15,6 +15,8 @@ public struct SchemaSyncScript {
     // In the order they have to run.
     private var enumValues: [String] = []
     private var namespaces: [String] = []
+    /// Ahead of the other drops: no key can go while one of these relies on it.
+    private var foreignKeyDrops: [String] = []
     private var drops: [String] = []
     private var types: [String] = []
     private var tables: [String] = []
@@ -57,7 +59,7 @@ public struct SchemaSyncScript {
         func oneLine(_ text: String) -> String { text.split(whereSeparator: \.isNewline).joined(separator: " ") }
         var parts = ["-- Makes \(oneLine(targetName)) match \(oneLine(sourceName)). Read it before running it on \(oneLine(targetName)).\n"
             + "-- Run executes the statement at the cursor; select all to run the whole script."]
-        let body = [namespaces, types, drops, tables, columns, keys, foreignKeys, orderedViews()].flatMap { $0 }
+        let body = [namespaces, types, foreignKeyDrops, drops, tables, columns, keys, foreignKeys, orderedViews()].flatMap { $0 }
         // An enum value can't be used in the transaction that added it.
         parts += enumValues
         // MySQL commits after every change of structure, so a transaction would only
@@ -165,7 +167,8 @@ public struct SchemaSyncScript {
 
     // MARK: Views
 
-    private mutating func createView(_ view: SchemaDescription.Table, replacing: Bool) {
+    /// `keepsColumns`: the view it replaces has the same columns, or the first of them.
+    private mutating func createView(_ view: SchemaDescription.Table, replacing: Bool, keepsColumns: Bool = true) {
         let query = view.query ?? ""
         guard !query.isEmpty else {
             manual.append("The definition of the view \(quote(view.name)) can't be read with this login.")
@@ -182,6 +185,15 @@ public struct SchemaSyncScript {
                 + "CREATE MATERIALIZED VIEW \(name)\(settings) AS\n\(query);"
                 // They went with the view.
                 + view.indexes.map { "\n\n" + createIndex($0, on: view.name) }.joined()
+        case .mysql, .mariadb:
+            func option(_ kind: SchemaDescription.Option.Kind) -> String? { view.options.first { $0.kind == kind }?.value }
+            let security = option(.viewSecurity)
+            sql = (replacing && security == nil ? "-- From now on it reads its tables with the rights of whoever runs this.\n" : "")
+                + "CREATE \(replacing ? "OR REPLACE " : "")\(security.map { $0 + " " } ?? "")VIEW \(name) AS\n\(query)"
+                + "\(option(.checkOption).map { "\n" + $0 } ?? "");"
+        case _ where replacing && !keepsColumns:
+            sql = "-- Loses the privileges granted on it. Fails, changing nothing, if another view reads it.\n"
+                + "DROP VIEW \(name);\n\nCREATE VIEW \(name)\(settings) AS\n\(query);"
         default:
             // Keeps the view's privileges, but adds columns only at the end.
             sql = "CREATE \(replacing ? "OR REPLACE " : "")VIEW \(name)\(settings) AS\n\(query);"
@@ -196,7 +208,10 @@ public struct SchemaSyncScript {
         if isSameQuery, source.options == target.options {
             changeIndexes(source, target)
         } else {
-            createView(replacement, replacing: true)
+            let isPrefix = target.columns.count <= source.columns.count && zip(source.columns, target.columns).allSatisfy {
+                $0.name == $1.name && $0.type == $1.type && $0.collation == $1.collation
+            }
+            createView(replacement, replacing: true, keepsColumns: isPrefix)
         }
     }
 
@@ -354,7 +369,8 @@ public struct SchemaSyncScript {
                         keys.append("\(table) RENAME CONSTRAINT \(quote(right.name ?? "")) TO \(quote(left.name ?? ""));")
                     }
                 } else {
-                    drops.append(dropConstraint(right, from: target.name))
+                    let drop = dropConstraint(right, from: target.name)
+                    if right.kind == .foreignKey { foreignKeyDrops.append(drop) } else { drops.append(drop) }
                     append(left, to: target.name)
                 }
             case (nil, nil): break
@@ -466,7 +482,7 @@ public struct SchemaSyncScript {
                 if left == nil {
                     removals.append(dropConstraint(right, from: target.name))
                 } else if right.kind == .foreignKey {
-                    drops.append(dropConstraint(right, from: target.name))
+                    foreignKeyDrops.append(dropConstraint(right, from: target.name))
                 } else {
                     clauses.append(dropClause(right))
                 }
@@ -499,6 +515,18 @@ public struct SchemaSyncScript {
         }
     }
 
+    /// Whether a table that has rows takes the column: they all get its default, which
+    /// therefore has to be a constant, and one no foreign key could object to.
+    private static func canAddToSQLiteRows(_ column: SchemaDescription.Column, item: String) -> Bool {
+        var value = SQLTokens(column.defaultValue ?? "NULL", syntax: .sqlite).code()
+        if let sign = value.first, sign.isSymbol("-") || sign.isSymbol("+") { value.removeFirst() }
+        let isBlob = value.count == 2 && value[0].isWord("X") && value[1].kind == .string
+        guard value.count == 1 || isBlob,
+              !value[0].isWord("CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME") else { return false }
+        if value[0].isWord("NULL") { return column.isNullable }
+        return !SQLTokens(item, syntax: .sqlite).code().contains { $0.isWord("REFERENCES") }
+    }
+
     /// SQLite adds and drops columns and nothing else.
     private mutating func alterSQLite(_ source: SchemaDescription.Table, _ target: SchemaDescription.Table) {
         let name = quote(target.name)
@@ -513,7 +541,7 @@ public struct SchemaSyncScript {
                     ($0.kind == .unique || $0.kind == .primaryKey) && $0.definition.contains(quote(new.name))
                 }
                 let isStored = if case .generated(_, true) = new.supply { true } else { false }
-                if let item, !isKey, !isStored, new.isNullable || new.defaultValue != nil {
+                if let item, !isKey, !isStored, Self.canAddToSQLiteRows(new, item: item.text) {
                     added.append(item.text)
                     columns.append("ALTER TABLE \(name) ADD COLUMN \(item.text);")
                 } else {

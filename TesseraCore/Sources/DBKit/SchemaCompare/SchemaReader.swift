@@ -240,7 +240,8 @@ struct MySQLSchemaReader {
             ORDER BY TABLE_NAME, ORDINAL_POSITION
             """)
         let views = try await rows("""
-            SELECT TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE()
+            SELECT TABLE_NAME, VIEW_DEFINITION, SECURITY_TYPE, CHECK_OPTION FROM information_schema.VIEWS
+            WHERE TABLE_SCHEMA = DATABASE()
             """)
         let keyColumns = try await rows("""
             SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME,
@@ -292,7 +293,7 @@ struct MySQLSchemaReader {
         func byTable(_ rows: [[Cell]]) -> [String: [[Cell]]] { Dictionary(grouping: rows) { $0.text(0) } }
         let columnsByTable = byTable(columns), indexesByTable = byTable(indexRows), checksByTable = byTable(checks)
         let keysByTable = byTable(keyColumns), rulesByTable = byTable(rules)
-        let queries = Dictionary(views.map { ($0.text(0), $0.text(1)) }, uniquingKeysWith: { first, _ in first })
+        let viewsByName = byTable(views)
         let quote = DatabaseKind.mysql.dialect.quote
 
         var description = SchemaDescription(engine: engine, serverVersion: version)
@@ -300,8 +301,13 @@ struct MySQLSchemaReader {
             let name = row.text(0)
             if row.text(1) == "VIEW" {
                 // Qualified with the database it lives in, which is what differs by design.
-                let query = (queries[name] ?? "").replacingOccurrences(of: quote(database) + ".", with: "")
-                description.tables.append(.init(name: .init(name: name), kind: .view, query: query))
+                let view = viewsByName[name]?.first ?? []
+                let query = view.text(1).replacingOccurrences(of: quote(database) + ".", with: "")
+                var options: [SchemaDescription.Option] = []
+                if view.text(2).uppercased() == "INVOKER" { options.append(.init(.viewSecurity, "SQL SECURITY INVOKER")) }
+                let check = view.text(3).uppercased()
+                if check == "LOCAL" || check == "CASCADED" { options.append(.init(.checkOption, "WITH \(check) CHECK OPTION")) }
+                description.tables.append(.init(name: .init(name: name), kind: .view, options: options, query: query))
                 continue
             }
             var columnChecks: [String: String] = [:]

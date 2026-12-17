@@ -154,6 +154,32 @@ class MySQLSchemaCompareTests: XCTestCase {
         let end = try await compare()
         XCTAssertEqual(summary(end), [])
     }
+
+    /// Left out, they would go back to the default: the view would read with the rights of
+    /// whoever ran the script.
+    func testViewsKeepTheirSecurityAndCheckOption() async throws {
+        try await run("""
+            CREATE TABLE t (id int PRIMARY KEY, name varchar(9));
+            CREATE SQL SECURITY INVOKER VIEW v AS SELECT id, name FROM t WHERE id > 0 WITH LOCAL CHECK OPTION;
+            CREATE SQL SECURITY INVOKER VIEW w AS SELECT id FROM t;
+            """, on: Self.source)
+        try await run("""
+            CREATE TABLE t (id int PRIMARY KEY, name varchar(9));
+            CREATE SQL SECURITY INVOKER VIEW v AS SELECT id FROM t;
+            CREATE VIEW w AS SELECT id FROM t;
+            """, on: Self.target)
+        let comparison = try await compare()
+        XCTAssertEqual(comparison.objects.map(\.name.name), ["v", "w"])
+        XCTAssertEqual(comparison.objects[1].items.map(\.source), ["SQL SECURITY INVOKER"])
+        let script = try await script(comparison)
+        try await run(script, on: Self.target)
+        let left = try await compare()
+        XCTAssertEqual(summary(left), [], script)
+        let views = try await databases[Self.target]!.execute("""
+            SELECT SECURITY_TYPE, CHECK_OPTION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME
+            """)
+        XCTAssertEqual(views.rows.map { $0.map(\.text) }, [["INVOKER", "LOCAL"], ["INVOKER", "NONE"]])
+    }
 }
 
 /// The two report the same structure in different words.

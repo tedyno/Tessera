@@ -161,4 +161,24 @@ final class PostgresSchemaCompareTests: XCTestCase {
         XCTAssertEqual(description.tables[0].indexes.map(\.body), ["USING btree (at)"])
         XCTAssertEqual(description.tables[0].options, [.init(.partitioning, "RANGE (at)")])
     }
+
+    func testViewThatLosesAColumnAndKeysThatChangeTogether() async throws {
+        try await run("""
+            CREATE TABLE line (a int, b int, c int, PRIMARY KEY (a, b, c));
+            CREATE TABLE part (a int, b int, c int, CONSTRAINT part_line FOREIGN KEY (a, b, c) REFERENCES line (a, b, c));
+            CREATE VIEW fewer AS SELECT a FROM line;
+            CREATE VIEW more AS SELECT a, b, c FROM line;
+            """, on: Self.source)
+        try await run("""
+            CREATE TABLE line (a int, b int, c int NOT NULL, PRIMARY KEY (a, b));
+            CREATE TABLE part (a int, b int, c int, CONSTRAINT part_line FOREIGN KEY (a, b) REFERENCES line (a, b));
+            CREATE VIEW fewer AS SELECT a, b FROM line;
+            CREATE VIEW more AS SELECT a, b FROM line;
+            """, on: Self.target)
+        let script = SchemaSyncScript.text(for: try await compare(), sourceName: "a", targetName: "b")
+        XCTAssertTrue(script.contains("CREATE OR REPLACE VIEW public.more") || script.contains("CREATE OR REPLACE VIEW \"public\".\"more\""), script)
+        try await run(script, on: Self.target)
+        let left = try await compare()
+        XCTAssertEqual(left.objects.map { "\($0.id) \($0.items)" }, [], script)
+    }
 }

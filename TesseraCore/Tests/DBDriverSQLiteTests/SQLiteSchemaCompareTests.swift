@@ -129,4 +129,25 @@ final class SQLiteSchemaCompareTests: XCTestCase {
         XCTAssertFalse(script.contains("add CHECK"), script)
         XCTAssertTrue(script.contains("-- ALTER TABLE \"t\" DROP COLUMN \"extra\";"), script)
     }
+
+    /// Rows that are there already need a default SQLite can fill in by itself.
+    func testDefaultsThatCannotBeAddedToRows() async throws {
+        try await run("""
+            CREATE TABLE p (id INTEGER PRIMARY KEY);
+            CREATE TABLE t (id INTEGER PRIMARY KEY, at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, day TEXT DEFAULT (date('now')),
+                low INT NOT NULL DEFAULT -1, word TEXT DEFAULT 'a b', raw BLOB DEFAULT x'00', none TEXT DEFAULT NULL,
+                parent INT DEFAULT 1 REFERENCES p (id));
+            """, on: source)
+        try await run("""
+            CREATE TABLE p (id INTEGER PRIMARY KEY);
+            CREATE TABLE t (id INTEGER PRIMARY KEY);
+            INSERT INTO t VALUES (1);
+            PRAGMA foreign_keys = ON;
+            """, on: target)
+        let script = SchemaSyncScript.text(for: try await compare(), sourceName: "a", targetName: "b")
+        try await run(script, on: target)
+        let table = try await unwrapped(compare().objects.first)
+        XCTAssertEqual(table.items.filter { $0.kind == .column }.map(\.name), ["at", "day", "parent"], script)
+        XCTAssertTrue(script.contains("--     new column at: TEXT"), script)
+    }
 }
