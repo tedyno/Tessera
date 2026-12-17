@@ -186,6 +186,16 @@ extension SQLTokens {
         return result
     }
 
+    /// What a `$$…$$` string holds, without its tags. Nil for any other token.
+    func dollarQuotedBody(_ range: Range<Int>) -> Range<Int>? {
+        let dollar = UInt16(ascii: "$")
+        guard units[range].first == dollar,
+              let tagEnd = units[range].dropFirst().firstIndex(of: dollar) else { return nil }
+        let tag = units[range.lowerBound...tagEnd]
+        let isClosed = range.count >= 2 * tag.count && units[range].suffix(tag.count).elementsEqual(tag)
+        return tag.endIndex..<(isClosed ? range.upperBound - tag.count : range.upperBound)
+    }
+
     /// The identifier a quoted token names, its doubled quotes collapsed.
     private func unquoted(_ token: SQLToken) -> String {
         guard let open = units[token.range].first else { return "" }

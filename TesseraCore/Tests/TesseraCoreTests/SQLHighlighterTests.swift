@@ -24,6 +24,31 @@ final class SQLHighlighterTests: XCTestCase {
         XCTAssertEqual(spans(sql, .number), [])
     }
 
+    func testTheBodyOfABlockIsColouredAsCode() {
+        let sql = "DO $$\nBEGIN\n  DELETE FROM data WHERE id = '1a' AND n = 5; -- it's\nEND $$;"
+        XCTAssertEqual(spans(sql, .string), ["$$", "'1a'", "$$"])
+        XCTAssertEqual(spans(sql, .keyword), ["DO", "BEGIN", "DELETE", "FROM", "WHERE", "AND", "END"])
+        XCTAssertEqual(spans(sql, .number), ["5"])
+        XCTAssertEqual(spans(sql, .comment), ["-- it's"])
+        // Only the lines on screen, cut off before the closing tag.
+        XCTAssertEqual(spans(sql, .keyword, in: NSRange(location: 12, length: 15)), ["DELETE", "FROM"])
+    }
+
+    func testTheBodyOfAFunctionIsColouredAsCode() {
+        let sql = "CREATE OR REPLACE FUNCTION f(a text DEFAULT $$if$$) RETURNS int LANGUAGE plpgsql AS $f$ "
+            + "BEGIN EXECUTE $q$ select 1 $q$; RETURN 1; END $f$; SELECT language, $$ from $$"
+        XCTAssertEqual(spans(sql, .string), ["$$if$$", "$f$", "$q$ select 1 $q$", "$f$", "$$ from $$"])
+        XCTAssertEqual(spans(sql, .keyword), ["CREATE", "REPLACE", "FUNCTION", "DEFAULT", "RETURNS", "LANGUAGE",
+                                              "AS", "BEGIN", "EXECUTE", "RETURN", "END", "SELECT"]
+            .flatMap { $0 == "REPLACE" ? ["OR", $0] : [$0] })
+    }
+
+    func testABlockStillBeingWritten() {
+        XCTAssertEqual(spans("DO $$ BEGIN SELECT 'a", .string), ["$$", "'a"])
+        XCTAssertEqual(spans("DO $$", .string), ["$$"])
+        XCTAssertEqual(spans("DO $$$", .string), ["$$"])
+    }
+
     func testFollowsTheDialect() {
         XCTAssertEqual(spans(#"SELECT "a", 'b\'c' # note"#, .string, syntax: .mysql), [#""a""#, #"'b\'c'"#])
         XCTAssertEqual(spans("SELECT 1 # note", .comment, syntax: .mysql), ["# note"])

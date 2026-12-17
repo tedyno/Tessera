@@ -25,20 +25,61 @@ public enum SQLHighlighter {
         guard end > start else { return [] }
         // Everything up to the end of the range decides what the range contains; what
         // follows it doesn't.
-        let tokens = SQLTokens(string.substring(with: NSRange(location: start, length: end - start)), syntax: syntax)
-        return tokens.tokens.compactMap { token in
-            guard start + token.range.upperBound > range.location else { return nil }
-            let kind: Kind
-            switch token.kind {
-            case .word where keywords.contains(tokens.text(token).uppercased()): kind = .keyword
-            case .delimiterCommand: kind = .keyword
-            case .string: kind = .string
-            case .number: kind = .number
-            case .comment, .executableCommentMark: kind = .comment
-            default: return nil
-            }
-            return Span(range: NSRange(location: start + token.range.lowerBound, length: token.range.count), kind: kind)
+        let sql = string.substring(with: NSRange(location: start, length: end - start))
+        return spans(of: SQLTokens(sql, syntax: syntax), at: start, from: range.location,
+                     syntax: syntax, isRoutineBody: false)
+    }
+
+    /// The spans of `source`, which begins at `offset` of the edited text, that reach past
+    /// `location`. The body of a DO block or of a function is a string to the server but
+    /// code to whoever writes it, so its insides are coloured as such.
+    private static func spans(of source: SQLTokens, at offset: Int, from location: Int,
+                              syntax: SQLSyntax, isRoutineBody: Bool) -> [Span] {
+        var result: [Span] = []
+        func add(_ range: Range<Int>, _ kind: Kind) {
+            guard offset + range.upperBound > location else { return }
+            result.append(Span(range: NSRange(location: offset + range.lowerBound, length: range.count), kind: kind))
         }
+        /// The words that open the statement: enough for `CREATE OR REPLACE FUNCTION`.
+        var opening: [String] = []
+        var previous = ""
+        for token in source.tokens {
+            let word = token.kind == .word ? source.text(token).uppercased() : ""
+            if token.kind == .terminator {
+                opening = []
+            } else if token.isCode, opening.count < 4 {
+                opening.append(word)
+            }
+            let isBlock = opening.first == "DO"
+            let isRoutine = opening.first == "CREATE"
+                && (opening.contains("FUNCTION") || opening.contains("PROCEDURE"))
+            switch token.kind {
+            case .word where keywords.contains(word)
+                || (isRoutineBody || isBlock || isRoutine) && routineKeywords.contains(word):
+                add(token.range, .keyword)
+            case .delimiterCommand: add(token.range, .keyword)
+            case .string:
+                guard isBlock || isRoutine && previous == "AS",
+                      let body = source.dollarQuotedBody(token.range) else {
+                    add(token.range, .string)
+                    break
+                }
+                add(token.range.lowerBound..<body.lowerBound, .string)
+                if offset + body.upperBound > location {
+                    result += spans(of: SQLTokens(source.text(body), syntax: syntax),
+                                    at: offset + body.lowerBound, from: location,
+                                    syntax: syntax, isRoutineBody: true)
+                }
+                if body.upperBound < token.range.upperBound {
+                    add(body.upperBound..<token.range.upperBound, .string)
+                }
+            case .number: add(token.range, .number)
+            case .comment, .executableCommentMark: add(token.range, .comment)
+            default: break
+            }
+            if token.isCode { previous = word }
+        }
+        return result
     }
 
     private static let keywords: Set<String> = [
@@ -51,6 +92,13 @@ public enum SQLHighlighter {
         "FOREIGN", "REFERENCES", "DEFAULT", "TRUE", "FALSE", "COUNT", "SUM", "AVG",
         "MIN", "MAX", "COALESCE", "CAST",
         "BEGIN", "START", "TRANSACTION", "COMMIT", "ROLLBACK", "SAVEPOINT", "TRUNCATE",
-        "EXISTS", "EXPLAIN", "ANALYZE", "INTERVAL",
+        "EXISTS", "EXPLAIN", "ANALYZE", "INTERVAL", "REPLACE",
+    ]
+
+    /// Keywords only where a routine is written; elsewhere they are likely column names.
+    private static let routineKeywords: Set<String> = [
+        "DO", "FUNCTION", "PROCEDURE", "RETURNS", "LANGUAGE", "DECLARE", "IF", "ELSIF",
+        "ELSEIF", "LOOP", "WHILE", "FOR", "FOREACH", "EXIT", "CONTINUE", "RETURN", "QUERY",
+        "EXECUTE", "PERFORM", "CALL", "RAISE", "EXCEPTION", "NOTICE", "WARNING", "STRICT",
     ]
 }
