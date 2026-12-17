@@ -1104,6 +1104,20 @@ final class AppModel {
             tab.task = Task { await console.reloadRedisKeys(tab) }
             return
         }
+        whenConnected(tab) { [weak self] in self?.runConsole(tab) }
+    }
+
+    /// Runs `work` with the tab connected, or leaves the tab saying why it isn't. The
+    /// server's settings decide where a string ends, so before that neither the statement
+    /// under the cursor nor what it would destroy can be told for certain.
+    private func whenConnected(_ tab: QueryTab, _ work: @escaping () -> Void) {
+        guard let session = tab.session, !session.isReady else { return work() }
+        tab.task = Task {
+            if await console.connect(tab) { work() }
+        }
+    }
+
+    private func runConsole(_ tab: QueryTab) {
         // A selection spanning several statements runs all of them. One statement —
         // or a fragment of one — falls through to the ordinary path, so highlighting
         // a bit of a query and running it behaves exactly as it always has.
@@ -1314,6 +1328,10 @@ final class AppModel {
               // No plans for this engine (Redis): the dialect's empty prefix
               // would otherwise run the command itself, bypassing every scan.
               session.pipeline.supportsExplain else { return }
+        whenConnected(tab) { [weak self] in self?.explain(tab, on: session, analyze: analyze) }
+    }
+
+    private func explain(_ tab: QueryTab, on session: ConnectionSession, analyze: Bool) {
         let sql: String
         if tab.kind == .data {
             sql = tab.sql   // the generated SELECT for this data view
@@ -1737,10 +1755,8 @@ final class AppModel {
     func runSQLFile() {
         guard let (url, text) = pickSQLFile() else { return }
         guard let tab = loadFileIntoTab(url: url, text: text) else { return }
-        tab.task = Task {
-            // Connected first: the server's settings decide where a string ends, so only
-            // then is the script checked as the statements it will run as.
-            guard await console.connect(tab) else { return }
+        whenConnected(tab) { [weak self] in
+            guard let self else { return }
             // Through the engine's pipeline, not the SQL scan directly: a file of
             // Redis commands must get the FLUSH confirmation too.
             let pipeline = console.pipeline(for: tab)
