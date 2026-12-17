@@ -21,6 +21,7 @@ struct SchemaComparisonView: View {
 
     @State private var picksSource = false
     @State private var picksTarget = false
+    @State private var isNarrow = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -28,20 +29,14 @@ struct SchemaComparisonView: View {
             Divider()
             content.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .onGeometryChange(for: Bool.self) { $0.size.width < 900 } action: { isNarrow = $0 }
     }
 
     // MARK: Toolbar
 
     private var toolbar: some View {
         TabToolbar(name: tab.title, systemImage: QueryTab.Kind.comparison.icon) {
-            side(isSource: true, isPresented: $picksSource)
-            Button { actions.swap(tab) } label: {
-                Label("Swap Source and Target", systemImage: "arrow.left.arrow.right").labelStyle(.iconOnly)
-            }
-            .buttonStyle(.glassPill)
-            .disabled(model.sourceID == nil || model.targetID == nil || tab.isRunning)
-            .help("Swap Source and Target")
-            side(isSource: false, isPresented: $picksTarget)
+            // First, so that a narrow window doesn't scroll it out of sight.
             if tab.isRunning {
                 Button { tab.stop() } label: { Label("Stop", systemImage: "stop.fill") }
                     .buttonStyle(.glassPill)
@@ -50,6 +45,14 @@ struct SchemaComparisonView: View {
                     .buttonStyle(.glassPillProminent)
                     .disabled(!model.isReadyToCompare)
             }
+            side(isSource: true, isPresented: $picksSource)
+            Button { actions.swap(tab) } label: {
+                Label("Swap Source and Target", systemImage: "arrow.left.arrow.right").labelStyle(.iconOnly)
+            }
+            .buttonStyle(.glassPill)
+            .disabled(model.sourceID == nil || model.targetID == nil || tab.isRunning)
+            .help("Swap Source and Target")
+            side(isSource: false, isPresented: $picksTarget)
             if let comparison = model.comparison, !comparison.objects.isEmpty {
                 Button { actions.openScript(tab, nil) } label: { Label("Open Script", systemImage: "scroll") }
                     .buttonStyle(.glassPill)
@@ -76,7 +79,7 @@ struct SchemaComparisonView: View {
                         HStack(spacing: 4) {
                             Text(verbatim: chosen.name)
                             if !chosen.path.isEmpty {
-                                Text(verbatim: chosen.path.joined(separator: " › ")).foregroundStyle(.secondary)
+                                Text(verbatim: ConnectionPlace.shortened(chosen.path, limit: isNarrow ? 26 : 32)).foregroundStyle(.secondary)
                             }
                         }
                     } else {
@@ -85,7 +88,8 @@ struct SchemaComparisonView: View {
                 } icon: { Image(systemName: "cylinder.split.1x2") }
             }
             .buttonStyle(.plain).fixedSize().controlSize(.small).pillChrome()
-            .help(isSource ? "The connection whose schema is the model" : "The connection to bring in line with the source")
+            .help(chosen.map { Text(verbatim: ($0.path + [$0.name]).joined(separator: ConnectionPlace.separator)) }
+                  ?? Text(isSource ? "The connection whose schema is the model" : "The connection to bring in line with the source"))
             .popover(isPresented: isPresented, arrowEdge: .bottom) {
                 ConnectionPickerPopover(
                     // The source is free to be anything; the target has to go with it.
@@ -130,9 +134,9 @@ struct SchemaComparisonView: View {
                     }
                 } else {
                     HStack(spacing: 0) {
-                        list(comparison).frame(width: 300)
+                        list(comparison).frame(width: isNarrow ? 220 : 300)
                         Divider()
-                        detail.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        VStack(spacing: 0) { detail }.frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
             }
@@ -224,17 +228,29 @@ struct SchemaComparisonView: View {
     @ViewBuilder
     private var detail: some View {
         if let object = model.selected {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: object.kind.icon).foregroundStyle(.secondary)
+                    Text(verbatim: object.title).font(.headline).textSelection(.enabled)
+                    Spacer()
+                    Button { actions.openScript(tab, [object.id]) } label: { Label("Script", systemImage: "scroll") }
+                        .buttonStyle(.glassPill)
+                        .disabled(tab.isRunning)
+                        .help("Open Script for This Object")
+                }
+                // Says once, and in sight while scrolling, which column is which.
+                if object.change == .different {
+                    HStack(spacing: ComparisonItemRow.gutter) {
+                        columnHeading("Source", model.sourceID)
+                        columnHeading("Target", model.targetID)
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    HStack(spacing: 8) {
-                        Image(systemName: object.kind.icon).foregroundStyle(.secondary)
-                        Text(verbatim: object.title).font(.headline).textSelection(.enabled)
-                        Spacer()
-                        Button { actions.openScript(tab, [object.id]) } label: { Label("Script", systemImage: "scroll") }
-                            .buttonStyle(.glassPill)
-                            .disabled(tab.isRunning)
-                            .help("Open Script for This Object")
-                    }
                     if object.change == .different {
                         // Lazy: a wide table can differ in hundreds of columns.
                         LazyVStack(alignment: .leading, spacing: 12) {
@@ -252,15 +268,37 @@ struct SchemaComparisonView: View {
             .id(object.id)
         } else {
             Text("Select an object to see how it differs").foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    private func columnHeading(_ title: LocalizedStringKey, _ id: UUID?) -> some View {
+        let chosen = connections.first { $0.id == id }
+        return VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 6) {
+                Text(title).fontWeight(.semibold)
+                if let chosen { Text(verbatim: chosen.name) }
+            }
+            .font(.callout)
+            if let path = chosen?.path, !path.isEmpty {
+                Text(verbatim: path.joined(separator: ConnectionPlace.separator))
+                    .font(.caption).foregroundStyle(.secondary)
+                    .help(path.joined(separator: ConnectionPlace.separator))
+            }
+        }
+        .lineLimit(1)
+        .truncationMode(.middle)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
 /// One difference: what it is about, then both definitions beside each other.
 private struct ComparisonItemRow: View {
+    static let gutter: CGFloat = 8
     let item: SchemaComparison.Item
 
     var body: some View {
+        let diff = WordingDiff(source: item.source ?? "", target: item.target ?? "")
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Text(item.kind.title).foregroundStyle(.secondary)
@@ -276,18 +314,17 @@ private struct ComparisonItemRow: View {
                 }
             }
             .font(.callout)
-            HStack(alignment: .top, spacing: 8) {
-                side("Source", item.source)
-                side("Target", item.target)
+            HStack(alignment: .top, spacing: Self.gutter) {
+                side(item.source, marks: diff.source)
+                side(item.target, marks: diff.target)
             }
         }
     }
 
-    private func side(_ title: LocalizedStringKey, _ text: String?) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title).font(.caption2).foregroundStyle(.tertiary)
+    private func side(_ text: String?, marks: [Range<String.Index>]) -> some View {
+        Group {
             if let text {
-                DefinitionBox(text: text, tint: item.change.tint)
+                DefinitionBox(text: text, tint: item.change.tint, marks: marks)
             } else {
                 Text("Missing").font(.callout.italic()).foregroundStyle(.secondary).padding(8)
             }
@@ -299,9 +336,22 @@ private struct ComparisonItemRow: View {
 private struct DefinitionBox: View {
     let text: String
     let tint: Color
+    /// The words that differ from the other side.
+    var marks: [Range<String.Index>] = []
+
+    private var marked: AttributedString {
+        var marked = AttributedString(text)
+        for mark in marks {
+            guard let range = Range(mark, in: marked) else { continue }
+            marked[range].backgroundColor = tint.opacity(0.45)
+            // Not by colour alone.
+            marked[range].inlinePresentationIntent = .stronglyEmphasized
+        }
+        return marked
+    }
 
     var body: some View {
-        Text(verbatim: text)
+        Text(marked)
             .font(.system(.callout, design: .monospaced))
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
