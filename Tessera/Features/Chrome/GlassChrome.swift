@@ -191,9 +191,12 @@ struct PillChrome: ViewModifier {
             .frame(minHeight: PillMetrics.minContentHeight)
             .padding(.horizontal, PillMetrics.horizontal)
             .padding(.vertical, PillMetrics.vertical)
-            // Matches `GlassPillButtonStyle`, so a menu sitting between two
-            // buttons in the toolbar is the same material as its neighbours.
-            .glassEffect(.regular.interactive(), in: Capsule())
+            // The same material as `GlassPillButtonStyle`, but not `interactive()`:
+            // these labels open a menu or popover, which takes the mouse-up, so the
+            // glass never sees the press end — dismissing the menu then plays the
+            // press response late and the pill wobbles. The menu opening is the
+            // feedback.
+            .glassEffect(.regular, in: Capsule())
     }
 }
 
