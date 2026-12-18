@@ -344,6 +344,11 @@ final class QueryTab: Identifiable {
     /// means a plain caret, and ⌘↩ falls back to the statement under it.
     var selectionLength = 0
 
+    /// Set by Format SQL; the editor showing this tab lays out its text (as one undoable
+    /// edit) and clears it. A flag on the tab rather than a counter, so a pane's editor,
+    /// reused across tabs, can't mistake another tab's count for a fresh request.
+    var formatRequested = false
+
     /// What the user highlighted, as the editor counts it.
     var selectedRange: NSRange { NSRange(location: cursorPosition, length: selectionLength) }
     /// Set to scroll the results grid to a column by name after a query runs.

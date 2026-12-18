@@ -18,6 +18,10 @@ struct SQLEditor: NSViewRepresentable {
     /// Length of the selection at `cursor`, so ⌘↩ can run everything the user
     /// highlighted rather than just the statement the caret happens to sit in.
     var selectionLength: Binding<Int>?
+    /// Set by Format SQL. Passed as a value, so the pane's body reads it and a request
+    /// reaches the editor; `onFormatHandled` clears it once the text is laid out.
+    var formatRequested = false
+    var onFormatHandled: () -> Void = {}
     /// Read-only mode: shows highlighted, selectable SQL that can't be edited
     /// (used to display a data view's generated query).
     var readOnly: Bool = false
@@ -96,6 +100,14 @@ struct SQLEditor: NSViewRepresentable {
             context.coordinator.textVersion &+= 1
             context.coordinator.highlight()
             context.coordinator.scheduleDeferredWork()
+        }
+        if formatRequested, !readOnly {
+            // Not during the view update: formatting writes back to the tab.
+            let handled = onFormatHandled
+            DispatchQueue.main.async { [weak coordinator = context.coordinator] in
+                handled()
+                coordinator?.formatSQL()
+            }
         }
         if focusTrigger != context.coordinator.lastFocusTrigger {
             context.coordinator.lastFocusTrigger = focusTrigger
@@ -226,10 +238,43 @@ struct SQLEditor: NSViewRepresentable {
             highlight()
         }
 
+        /// Format SQL may change only the case of keywords, which the guard below
+        /// would take for autocorrect.
+        private var isFormatting = false
+
+        /// Lays out the selection, or the whole text when nothing is selected, as one
+        /// undoable edit. Beeps when the formatter declines (unfinished string or
+        /// comment) rather than touching text it can't prove it leaves intact.
+        func formatSQL() {
+            guard let textView, textView.isEditable else { return }
+            let ns = textView.string as NSString
+            let selection = textView.selectedRange()
+            let range = selection.length > 0 ? selection : NSRange(location: 0, length: ns.length)
+            let source = ns.substring(with: range)
+            guard let formatted = SQLFormatter.format(source, syntax: syntax) else {
+                NSSound.beep()
+                return
+            }
+            guard formatted != source else { return }
+            isFormatting = true
+            defer { isFormatting = false }
+            guard textView.shouldChangeText(in: range, replacementString: formatted) else { return }
+            textView.replaceCharacters(in: range, with: formatted)
+            textView.didChangeText()
+            undo.setActionName(String(localized: "Format SQL"))
+            let length = (formatted as NSString).length
+            textView.setSelectedRange(selection.length > 0
+                ? NSRange(location: range.location, length: length)
+                : NSRange(location: min(selection.location, length), length: 0))
+            textView.scrollRangeToVisible(textView.selectedRange())
+            highlight()
+        }
+
         // Reject automatic capitalization/autocorrect (case-only changes). Automatic
         // substitutions arrive via the plural method; manual typing via the singular.
         func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange,
                       replacementString: String?) -> Bool {
+            guard !isFormatting else { return true }
             guard let replacement = replacementString, affectedCharRange.length > 0 else { return true }
             let existing = (textView.string as NSString).substring(with: affectedCharRange)
             return !SQLText.isCaseOnlyChange(from: existing, to: replacement)
@@ -237,6 +282,7 @@ struct SQLEditor: NSViewRepresentable {
 
         func textView(_ textView: NSTextView, shouldChangeTextInRanges affectedRanges: [NSValue],
                       replacementStrings: [String]?) -> Bool {
+            guard !isFormatting else { return true }
             guard let replacements = replacementStrings, replacements.count == affectedRanges.count else { return true }
             let ns = textView.string as NSString
             for (offset, value) in affectedRanges.enumerated() {

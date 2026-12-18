@@ -155,6 +155,9 @@ struct TesseraCommands: Commands {
 
             Button("Focus Editor") { app.focusEditor() }
                 .keyboardShortcut("l")
+            Button("Format SQL") { app.formatActiveQuery() }
+                .keyboardShortcut("f", modifiers: [.shift, .command])
+                .disabled(!app.canFormat)
             Button("Refresh") { app.refreshActiveTab() }
                 .keyboardShortcut("r")
                 .disabled(!app.canRefreshActiveTab)

@@ -9449,6 +9449,28 @@
           }
         }
       }
+    },
+    "Format SQL": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Formátovat SQL"
+          }
+        }
+      }
+    },
+    "Format SQL (⇧⌘F)": {
+      "extractionState": "manual",
+      "localizations": {
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Formátovat SQL (⇧⌘F)"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

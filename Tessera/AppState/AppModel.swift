@@ -1354,6 +1354,18 @@ final class AppModel {
         runChecked(sql, on: tab)
     }
 
+    /// A SQL console — Redis commands have no layout to format.
+    var canFormat: Bool {
+        guard let tab = console.activeTab, tab.kind == .console else { return false }
+        return tab.session?.engine != .redis
+    }
+
+    /// Lays out the active console's selection, or all of it when nothing is selected.
+    func formatActiveQuery() {
+        guard canFormat else { return }
+        console.activeTab?.formatRequested = true
+    }
+
     var canExplain: Bool {
         guard let tab = console.activeTab, let session = tab.session, !tab.isRunning,
               tab.kind.hasResults,
@@ -1775,6 +1787,8 @@ final class AppModel {
         add("search", String(localized: "Search Everywhere…"), "⇧⌘O", "magnifyingglass") { self.showingSpotlight = true }
         add("toggle-sidebar", String(localized: "Toggle Sidebar"), "⌘S", "sidebar.left") { self.toggleSidebar() }
         add("focus-editor", String(localized: "Focus Editor"), "⌘L", "text.cursor") { self.focusEditor() }
+        add("format-sql", String(localized: "Format SQL"), "⇧⌘F", "text.alignleft",
+            enabled: canFormat) { self.formatActiveQuery() }
         add("refresh", String(localized: "Refresh Schema"), "⌘R", "arrow.clockwise",
             enabled: isConnected) { self.refreshSchema() }
         add("compare", String(localized: "Compare Schemas…"), nil, "arrow.left.arrow.right") { self.openComparison() }

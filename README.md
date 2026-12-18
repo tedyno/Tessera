@@ -40,7 +40,9 @@ which the whole picture is assembled.
   schemas, tables and columns.
 - **SQL console** with syntax highlighting, Tab-to-complete autocompletion (schema-aware),
   run-statement-at-cursor, server-side cancellation (`pg_cancel_backend` / `KILL QUERY`),
-  and running a `.sql` file statement by statement.
+  running a `.sql` file statement by statement, and **Format SQL** (⇧⌘F) — clauses on
+  their own lines, subqueries nested, keywords capitalised; DDL and routine bodies are left
+  as written, and nothing is changed unless every token comes out intact.
 - **Editable results grid** — edit, insert, duplicate and delete rows; changes are staged,
   listed with per-row discard, reviewable as SQL, and committed together. Multi-cell
   selection, copy/paste, and column auto-fit.

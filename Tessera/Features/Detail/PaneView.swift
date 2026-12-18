@@ -256,6 +256,13 @@ struct PaneView: View {
                 // place the way system chrome does.
                 .glassEffectTransition(.materialize)
             }
+            if tab.session?.engine != .redis {
+                Button { model.activate(tab); tab.formatRequested = true } label: {
+                    Label("Format SQL", systemImage: "text.alignleft").labelStyle(.iconOnly)
+                }
+                .buttonStyle(.glassPill)
+                .help("Format SQL (⇧⌘F)")
+            }
             savedQueriesMenu(tab)
             Button { model.activate(tab); showingHistory = true } label: {
                 Label("History", systemImage: "clock.arrow.circlepath").labelStyle(.iconOnly)
@@ -311,6 +318,8 @@ struct PaneView: View {
                   cursor: Binding(get: { tab.cursorPosition }, set: { tab.cursorPosition = $0 }),
                   selectionLength: Binding(get: { tab.selectionLength },
                                            set: { tab.selectionLength = $0 }),
+                  formatRequested: tab.formatRequested,
+                  onFormatHandled: { tab.formatRequested = false },
                   onFocus: { model.activate(tab) })
             .frame(height: currentEditorHeight)
     }
